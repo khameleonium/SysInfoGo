@@ -37,12 +37,8 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 }
 
 func collectWMI(ctx context.Context, info *Info) {
-	raw := wmi.QueryList(ctx, "path", "Win32_PhysicalMemory", "get", "Capacity,Speed,ConfiguredClockSpeed,Manufacturer,PartNumber,SMBIOSMemoryType,FormFactor,DeviceLocator")
-	if raw == "" {
-		return
-	}
-
-	records := wmi.ParseList(raw)
+	records := wmi.QueryRecords(ctx, "Win32_PhysicalMemory",
+		"Capacity,Speed,ConfiguredClockSpeed,Manufacturer,PartNumber,SMBIOSMemoryType,FormFactor,DeviceLocator", "")
 	for _, rec := range records {
 		slot := SlotInfo{
 			Locator:      strings.TrimSpace(rec["DeviceLocator"]),
@@ -131,13 +127,9 @@ func collectWMI(ctx context.Context, info *Info) {
 		info.Spec = typeAndForm
 	}
 
-	arrayRaw := wmi.QueryList(ctx, "path", "Win32_PhysicalMemoryArray", "get", "MemoryDevices")
-	if arrayRaw != "" {
-		arrRecords := wmi.ParseList(arrayRaw)
-		if len(arrRecords) > 0 {
-			if devs, err := strconv.Atoi(arrRecords[0]["MemoryDevices"]); err == nil && devs > info.UsedSlots {
-				info.TotalSlots = devs
-			}
+	if arr := wmi.QueryRecords(ctx, "Win32_PhysicalMemoryArray", "MemoryDevices", ""); len(arr) > 0 {
+		if devs, err := strconv.Atoi(arr[0]["MemoryDevices"]); err == nil && devs > info.UsedSlots {
+			info.TotalSlots = devs
 		}
 	}
 	if info.TotalSlots < info.UsedSlots {

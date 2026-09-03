@@ -45,8 +45,7 @@ func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 	report.Checks = append(report.Checks, adminCheck)
 
 	wmiCheck := CheckItem{Name: "Служба Windows WMI (winmgmt)"}
-	raw := wmi.QueryList(ctx, "path", "Win32_OperatingSystem", "get", "Caption,Version")
-	if raw != "" {
+	if len(wmi.QueryRecords(ctx, "Win32_OperatingSystem", "Caption,Version", "")) > 0 {
 		wmiCheck.Status = StatusOK
 		wmiCheck.Value = "WMI подсистема отвечает корректно"
 	} else {

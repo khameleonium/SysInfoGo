@@ -27,9 +27,7 @@ func DisableColors() {
 func Red(s string) string    { return ColorRed + s + ColorReset }
 func Green(s string) string  { return ColorGreen + s + ColorReset }
 func Yellow(s string) string { return ColorYellow + s + ColorReset }
-func Cyan(s string) string   { return ColorCyan + s + ColorReset }
 func Bold(s string) string   { return ColorBold + s + ColorReset }
-func Dim(s string) string    { return ColorDim + s + ColorReset }
 
 func TempColor(temp float64, s string) string {
 	switch {
@@ -40,11 +38,4 @@ func TempColor(temp float64, s string) string {
 	default:
 		return Green(s)
 	}
-}
-
-func StatusColor(ok bool, s string) string {
-	if ok {
-		return Green(s)
-	}
-	return Red(s)
 }

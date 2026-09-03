@@ -91,7 +91,7 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 	}
 	count := int(countVar.Val)
 
-	var records []map[string]string
+	records := make([]map[string]string, 0, count)
 	for i := 0; i < count; i++ {
 		itemRaw, err := oleutil.CallMethod(rows, "ItemIndex", i)
 		if err != nil {
@@ -180,101 +180,4 @@ func QueryRecordsLive(_ context.Context, class, fields, namespace string) []map[
 		return nil
 	}
 	return records
-}
-
-// QueryList is a backward-compatible wrapper that translates wmic.exe-style arguments
-// into a native WMI query. It returns raw text in key=value format for ParseList.
-//
-// Deprecated: Use QueryRecords directly for better performance and type safety.
-//
-// Supported argument patterns:
-//   - "path", "Win32_ClassName", "get", "Field1,Field2"              (standard)
-//   - "path", "namespace:ClassName", "get", "Field1,Field2"          (custom namespace)
-//   - "baseboard", "get", "Field1,Field2"                            (wmic alias)
-//   - "bios", "get", "Field1,Field2"                                 (wmic alias)
-func QueryList(ctx context.Context, args ...string) string {
-	class, fields, namespace := parseWmicArgs(args)
-	if class == "" || fields == "" {
-		return ""
-	}
-
-	records := QueryRecords(ctx, class, fields, namespace)
-	if len(records) == 0 {
-		return ""
-	}
-
-	// Convert records back to wmic-style text for backward compatibility
-	var sb strings.Builder
-	for _, rec := range records {
-		for k, v := range rec {
-			sb.WriteString(k)
-			sb.WriteByte('=')
-			sb.WriteString(v)
-			sb.WriteByte('\n')
-		}
-		sb.WriteByte('\n')
-	}
-	return sb.String()
-}
-
-// parseWmicArgs translates wmic.exe command-line arguments into WQL components.
-func parseWmicArgs(args []string) (class, fields, namespace string) {
-	namespace = "" // default: root\cimv2
-
-	// Handle wmic aliases: "baseboard get ..." -> Win32_BaseBoard
-	if len(args) >= 3 {
-		alias := strings.ToLower(args[0])
-		if alias == "baseboard" && strings.ToLower(args[1]) == "get" {
-			return "Win32_BaseBoard", args[2], namespace
-		}
-		if alias == "bios" && strings.ToLower(args[1]) == "get" {
-			return "Win32_BIOS", args[2], namespace
-		}
-	}
-
-	// Handle "path" prefix: "path", "ClassName", "get", "Fields"
-	if len(args) >= 4 && strings.ToLower(args[0]) == "path" && strings.ToLower(args[2]) == "get" {
-		classArg := args[1]
-		fields = args[3]
-
-		// Check for namespace:class format (e.g. "root\OpenHardwareMonitor:Sensor")
-		if idx := strings.LastIndex(classArg, ":"); idx > 0 {
-			namespace = classArg[:idx]
-			class = classArg[idx+1:]
-		} else {
-			class = classArg
-		}
-		return class, fields, namespace
-	}
-
-	return "", "", ""
-}
-
-// ParseList parses a block of key=value text output into a list of maps.
-// Kept for backward compatibility with callers that haven't migrated to QueryRecords.
-func ParseList(raw string) []map[string]string {
-	var results []map[string]string
-	var current map[string]string
-
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			if len(current) > 0 {
-				results = append(results, current)
-				current = nil
-			}
-			continue
-		}
-		if current == nil {
-			current = make(map[string]string)
-		}
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			current[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
-		}
-	}
-	if len(current) > 0 {
-		results = append(results, current)
-	}
-	return results
 }

@@ -17,98 +17,77 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	var gpus []GPUInfo
 	var displays []DisplayInfo
 
-	raw := wmi.QueryList(ctx, "path", "Win32_VideoController", "get", "Name,AdapterRAM,DriverVersion,VideoProcessor,PNPDeviceID,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate")
-	if raw != "" {
-		records := wmi.ParseList(raw)
-		for _, record := range records {
-			name := record["Name"]
-			if name == "" {
-				name = record["VideoProcessor"]
-			}
-			if name == "" {
-				continue
-			}
+	for _, record := range wmi.QueryRecords(ctx, "Win32_VideoController",
+		"Name,AdapterRAM,DriverVersion,VideoProcessor,PNPDeviceID,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate", "") {
+		name := record["Name"]
+		if name == "" {
+			name = record["VideoProcessor"]
+		}
+		if name == "" {
+			continue
+		}
 
-			pnpID := record["PNPDeviceID"]
-			hRes, _ := strconv.Atoi(record["CurrentHorizontalResolution"])
-			vRes, _ := strconv.Atoi(record["CurrentVerticalResolution"])
-			refresh, _ := strconv.Atoi(record["CurrentRefreshRate"])
+		pnpID := record["PNPDeviceID"]
+		hRes, _ := strconv.Atoi(record["CurrentHorizontalResolution"])
+		vRes, _ := strconv.Atoi(record["CurrentVerticalResolution"])
+		refresh, _ := strconv.Atoi(record["CurrentRefreshRate"])
 
-			isVirt := isVirtualAdapter(name, pnpID)
-
-			if isVirt {
-				disp := DisplayInfo{
-					Name:        name,
-					IsVirtual:   true,
-					RefreshRate: refresh,
-				}
-				if hRes > 0 && vRes > 0 {
-					disp.Resolution = fmt.Sprintf("%dx%d", hRes, vRes)
-				}
-				displays = append(displays, disp)
-				continue
-			}
-
-			g := GPUInfo{
-				Name:          name,
-				Vendor:        detectVendor(name),
-				DriverVersion: record["DriverVersion"],
-				IsVirtual:     false,
-			}
-			if ramStr, ok := record["AdapterRAM"]; ok && ramStr != "" {
-				if ramBytes, err := strconv.ParseInt(ramStr, 10, 64); err == nil && ramBytes > 0 {
-					g.VRAMMB = int(ramBytes / (1024 * 1024))
-				}
-			}
-
-			nvWarns := collectNvidia(ctx, &g)
-			warns = append(warns, nvWarns...)
-			gpus = append(gpus, g)
-
+		if isVirtualAdapter(name, pnpID) {
+			disp := DisplayInfo{Name: name, IsVirtual: true, RefreshRate: refresh}
 			if hRes > 0 && vRes > 0 {
-				disp := DisplayInfo{
-					Name:        name + " Display",
-					Resolution:  fmt.Sprintf("%dx%d", hRes, vRes),
-					RefreshRate: refresh,
-					IsVirtual:   false,
-					GPUName:     name,
-				}
-				displays = append(displays, disp)
+				disp.Resolution = fmt.Sprintf("%dx%d", hRes, vRes)
 			}
+			displays = append(displays, disp)
+			continue
+		}
+
+		g := GPUInfo{
+			Name:          name,
+			Vendor:        detectVendor(name),
+			DriverVersion: record["DriverVersion"],
+		}
+		if ramBytes, err := strconv.ParseInt(record["AdapterRAM"], 10, 64); err == nil && ramBytes > 0 {
+			g.VRAMMB = int(ramBytes / (1024 * 1024))
+		}
+
+		warns = append(warns, collectNvidia(ctx, &g)...)
+		gpus = append(gpus, g)
+
+		if hRes > 0 && vRes > 0 {
+			displays = append(displays, DisplayInfo{
+				Name:        name + " Display",
+				Resolution:  fmt.Sprintf("%dx%d", hRes, vRes),
+				RefreshRate: refresh,
+				GPUName:     name,
+			})
 		}
 	}
 
-	// Also check Win32_DesktopMonitor for physical monitors
-	monRaw := wmi.QueryList(ctx, "path", "Win32_DesktopMonitor", "get", "Name,MonitorManufacturer,PNPDeviceID,ScreenWidth,ScreenHeight")
-	if monRaw != "" {
-		monRecords := wmi.ParseList(monRaw)
-		for _, rec := range monRecords {
-			mName := rec["Name"]
-			mMan := rec["MonitorManufacturer"]
-			w, _ := strconv.Atoi(rec["ScreenWidth"])
-			h, _ := strconv.Atoi(rec["ScreenHeight"])
+	// Also check Win32_DesktopMonitor for physical monitors.
+	for _, rec := range wmi.QueryRecords(ctx, "Win32_DesktopMonitor",
+		"Name,MonitorManufacturer,PNPDeviceID,ScreenWidth,ScreenHeight", "") {
+		mName := rec["Name"]
+		w, _ := strconv.Atoi(rec["ScreenWidth"])
+		h, _ := strconv.Atoi(rec["ScreenHeight"])
+		if mName == "" || w <= 0 || h <= 0 {
+			continue
+		}
 
-			if mName != "" && w > 0 && h > 0 {
-				fullName := mName
-				if mMan != "" && !strings.Contains(fullName, mMan) {
-					fullName = mMan + " " + mName
-				}
-				// Check if duplicate
-				exists := false
-				for _, d := range displays {
-					if d.Resolution == fmt.Sprintf("%dx%d", w, h) && !d.IsVirtual {
-						exists = true
-						break
-					}
-				}
-				if !exists {
-					displays = append(displays, DisplayInfo{
-						Name:       fullName,
-						Resolution: fmt.Sprintf("%dx%d", w, h),
-						IsVirtual:  false,
-					})
-				}
+		fullName := mName
+		if mMan := rec["MonitorManufacturer"]; mMan != "" && !strings.Contains(fullName, mMan) {
+			fullName = mMan + " " + mName
+		}
+		res := fmt.Sprintf("%dx%d", w, h)
+
+		duplicate := false
+		for _, d := range displays {
+			if d.Resolution == res && !d.IsVirtual {
+				duplicate = true
+				break
 			}
+		}
+		if !duplicate {
+			displays = append(displays, DisplayInfo{Name: fullName, Resolution: res})
 		}
 	}
 

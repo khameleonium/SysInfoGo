@@ -1,94 +1,38 @@
 package wmi
 
 import (
-	"reflect"
+	"context"
 	"testing"
 )
 
-func TestParseList(t *testing.T) {
-	raw := "Name=Test\r\nValue=123\r\n\r\nName=Test2\r\nValue=456\r\n\r\n"
-	records := ParseList(raw)
-
-	if len(records) != 2 {
-		t.Fatalf("Expected 2 records, got %d", len(records))
+func TestSplitFields(t *testing.T) {
+	got := splitFields("A, B ,C")
+	want := []string{"A", "B", "C"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
-
-	expected1 := map[string]string{"Name": "Test", "Value": "123"}
-	if !reflect.DeepEqual(records[0], expected1) {
-		t.Errorf("First record mismatch: expected %v, got %v", expected1, records[0])
-	}
-
-	expected2 := map[string]string{"Name": "Test2", "Value": "456"}
-	if !reflect.DeepEqual(records[1], expected2) {
-		t.Errorf("Second record mismatch: expected %v, got %v", expected2, records[1])
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("field %d: got %q, want %q", i, got[i], want[i])
+		}
 	}
 }
 
-func TestParseListEmpty(t *testing.T) {
-	raw := "\r\n\r\n"
-	records := ParseList(raw)
-	if len(records) != 0 {
-		t.Errorf("Expected 0 records, got %d", len(records))
+func TestQueryRecordsCaching(t *testing.T) {
+	// Win32_ComputerSystem is static, so a second call must hit the cache and
+	// return the identical slice header.
+	a := QueryRecords(context.Background(), "Win32_ComputerSystem", "Name", "")
+	b := QueryRecords(context.Background(), "Win32_ComputerSystem", "Name", "")
+	if len(a) == 0 {
+		t.Skip("Win32_ComputerSystem unavailable")
+	}
+	if &a[0] != &b[0] {
+		t.Error("expected cached result to be reused")
 	}
 }
 
-func TestParseWmicArgs(t *testing.T) {
-	tests := []struct {
-		name      string
-		args      []string
-		wantClass string
-		wantField string
-		wantNS    string
-	}{
-		{
-			name:      "standard path query",
-			args:      []string{"path", "Win32_Processor", "get", "L2CacheSize,L3CacheSize"},
-			wantClass: "Win32_Processor",
-			wantField: "L2CacheSize,L3CacheSize",
-			wantNS:    "",
-		},
-		{
-			name:      "namespace:class format",
-			args:      []string{"path", "root\\OpenHardwareMonitor:Sensor", "get", "Name,Value,SensorType"},
-			wantClass: "Sensor",
-			wantField: "Name,Value,SensorType",
-			wantNS:    "root\\OpenHardwareMonitor",
-		},
-		{
-			name:      "baseboard alias",
-			args:      []string{"baseboard", "get", "Manufacturer,Product,SerialNumber"},
-			wantClass: "Win32_BaseBoard",
-			wantField: "Manufacturer,Product,SerialNumber",
-			wantNS:    "",
-		},
-		{
-			name:      "bios alias",
-			args:      []string{"bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate"},
-			wantClass: "Win32_BIOS",
-			wantField: "Manufacturer,SMBIOSBIOSVersion,ReleaseDate",
-			wantNS:    "",
-		},
-		{
-			name:      "empty args",
-			args:      []string{},
-			wantClass: "",
-			wantField: "",
-			wantNS:    "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			class, fields, ns := parseWmicArgs(tt.args)
-			if class != tt.wantClass {
-				t.Errorf("class: got %q, want %q", class, tt.wantClass)
-			}
-			if fields != tt.wantField {
-				t.Errorf("fields: got %q, want %q", fields, tt.wantField)
-			}
-			if ns != tt.wantNS {
-				t.Errorf("namespace: got %q, want %q", ns, tt.wantNS)
-			}
-		})
+func TestQueryRecordsUnknownClass(t *testing.T) {
+	if got := QueryRecords(context.Background(), "Win32_NoSuchClass_xyz", "Name", ""); got != nil {
+		t.Errorf("unknown class: got %v, want nil", got)
 	}
 }

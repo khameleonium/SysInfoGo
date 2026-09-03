@@ -10,12 +10,7 @@ import (
 )
 
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
-	raw := wmi.QueryList(ctx, "path", "Win32_Battery", "get", "BatteryStatus,EstimatedChargeRemaining,EstimatedRunTime")
-	if raw == "" {
-		return &Info{Present: false}, nil, nil
-	}
-
-	records := wmi.ParseList(raw)
+	records := wmi.QueryRecords(ctx, "Win32_Battery", "BatteryStatus,EstimatedChargeRemaining,EstimatedRunTime", "")
 	if len(records) == 0 {
 		return &Info{Present: false}, nil, nil
 	}

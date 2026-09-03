@@ -23,10 +23,6 @@ type AggregatedData struct {
 	Warnings     []Warning      `json:"warnings"`
 }
 
-type SectionInfo interface {
-	SectionName() string
-}
-
 type Formatter interface {
 	Format(data *AggregatedData) string
 }

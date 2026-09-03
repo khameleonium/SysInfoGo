@@ -14,7 +14,6 @@ type CSVLogger struct {
 	file   *os.File
 	writer *csv.Writer
 	header []string
-	sep    rune
 }
 
 func NewLogger(path string, appendMode bool) (*CSVLogger, error) {
@@ -34,7 +33,7 @@ func NewLogger(path string, appendMode bool) (*CSVLogger, error) {
 	w.Comma = ';'
 	w.UseCRLF = true
 
-	return &CSVLogger{file: f, writer: w, sep: ';'}, nil
+	return &CSVLogger{file: f, writer: w}, nil
 }
 
 func (l *CSVLogger) WriteRow(ts time.Time, data map[string]any) error {
