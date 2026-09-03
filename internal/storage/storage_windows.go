@@ -1,10 +1,8 @@
 package storage
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,28 +10,43 @@ import (
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/user/sysinfogo/internal/output"
+	"github.com/user/sysinfogo/internal/wmi"
 )
 
 type wmiPartition struct {
 	DiskIndex   int
+	PartIndex   int
 	Name        string
 	SizeBytes   uint64
 	Type        string
 	Description string
 }
 
+// partKey is the "<diskIndex>,<partIndex>" key shared by the partition list and
+// the WMI association maps. It avoids Win32_DiskPartition.Name, which COM
+// returns localised ("Диск #1, раздел #1") while the association __PATH strings
+// stay invariant ("Disk #1, Partition #1").
+func partKey(diskIdx, partIdx int) string {
+	return fmt.Sprintf("%d,%d", diskIdx, partIdx)
+}
+
 type wmiDisk struct {
 	Index         int
 	Model         string
 	Serial        string
-	MediaType     string
+	MediaType     string // raw Win32_DiskDrive.MediaType ("Fixed hard disk media"...)
 	Size          uint64
-	InterfaceType string
+	InterfaceType string // raw Win32_DiskDrive.InterfaceType ("IDE", "SCSI", "USB")
 	Firmware      string
 	BytesPerSec   int
 	TotalSectors  uint64
 	PNPID         string
-	Status        string
+	Status        string // Win32_DiskDrive.Status — the OS's own verdict
+
+	// From MSFT_PhysicalDisk (Storage namespace), when available.
+	MSFTMediaCode int // 0 unknown, 3 HDD, 4 SSD, 5 SCM
+	MSFTBusType   int // see busTypeName
+	SpindleRPM    int // 0 for SSD
 }
 
 type wmiStaticCache struct {
@@ -51,7 +64,7 @@ func getWMIData(ctx context.Context) ([]wmiDisk, []wmiPartition, map[string]int,
 	cache.Lock()
 	defer cache.Unlock()
 
-	if time.Since(cache.timestamp) < 30*time.Second {
+	if time.Since(cache.timestamp) < 30*time.Second && cache.disks != nil {
 		return cache.disks, cache.partitions, cache.driveToDisk, cache.partRefToLetter
 	}
 
@@ -97,23 +110,13 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		idx, ok2 := seenDisks[diskNum]
 		if !ok2 {
 			phys := findWMIByDiskNumber(wmiDisks, diskNum)
-			if phys.Model == "" {
-				phys.Model = diskName(diskNum)
-			}
 
 			if wmParts, ok := partitionByDisk[diskNum]; ok {
 				for _, wp := range wmParts {
-					wpLetter, hasLetter := partRefToLetter[partRefKey(wp.Name)]
-					if hasLetter && wpLetter != "" {
+					if letter := partRefToLetter[partKey(wp.DiskIndex, wp.PartIndex)]; letter != "" {
 						continue
 					}
-					phys.Partitions = append(phys.Partitions, PartitionInfo{
-						Name:    wp.Name,
-						FSType:  classifyPartType(wp.Type),
-						TotalGB: float64(wp.SizeBytes) / (1024 * 1024 * 1024),
-						Type:    wpDescription(wp),
-						Hidden:  true,
-					})
+					phys.Partitions = append(phys.Partitions, hiddenPartition(wp))
 				}
 			}
 
@@ -138,8 +141,7 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 
 		if wmParts, ok := partitionByDisk[diskNum]; ok {
 			for _, wp := range wmParts {
-				wpLetter, hasLetter := partRefToLetter[wp.Name]
-				if hasLetter && strings.EqualFold(wpLetter, letter) {
+				if strings.EqualFold(partRefToLetter[partKey(wp.DiskIndex, wp.PartIndex)], letter) {
 					part.Type = wpDescription(wp)
 					break
 				}
@@ -147,10 +149,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 
 		disks[idx].Partitions = append(disks[idx].Partitions, part)
-		disks[idx].SizeGB = max(disks[idx].SizeGB, float64(wmiDiskSizeByNum(wmiDisks, diskNum))/(1024*1024*1024))
-		if disks[idx].Interface == "" {
-			disks[idx].Interface = detectInterface(disks[idx].Interface, disks[idx].Model, int(part.TotalGB))
-		}
 	}
 
 	for _, wd := range wmiDisks {
@@ -160,52 +158,57 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		d := wmiDiskToInfo(wd)
 		if wmParts, ok := partitionByDisk[wd.Index]; ok {
 			for _, wp := range wmParts {
-				wpLetter, hasLetter := partRefToLetter[wp.Name]
-				if hasLetter && wpLetter != "" {
+				if letter := partRefToLetter[partKey(wp.DiskIndex, wp.PartIndex)]; letter != "" {
 					continue
 				}
-				d.Partitions = append(d.Partitions, PartitionInfo{
-					Name:    wp.Name,
-					FSType:  classifyPartType(wp.Type),
-					TotalGB: float64(wp.SizeBytes) / (1024 * 1024 * 1024),
-					Type:    wpDescription(wp),
-					Hidden:  true,
-				})
+				d.Partitions = append(d.Partitions, hiddenPartition(wp))
 			}
 		}
 		disks = append(disks, d)
 	}
 
-	ramDisks := detectRAMDisks(ctx, usageByLetter, driveToDisk)
-	for _, rd := range ramDisks {
-		rde := DiskInfo{
+	for _, rd := range detectRAMDisks(ctx, usageByLetter, driveToDisk) {
+		disks = append(disks, DiskInfo{
 			Model:     fmt.Sprintf("RAM-диск (%s:)", rd.Name),
 			Interface: "RAM Disk",
 			MediaType: "RAM",
 			IsRAMDisk: true,
 			SizeGB:    float64(rd.Total) / (1024 * 1024 * 1024),
-			Health:    "OK",
-			HealthPct: 100,
 			Partitions: []PartitionInfo{{
 				Name:       fmt.Sprintf("%s:", rd.Name),
 				MountPoint: fmt.Sprintf("%s:", rd.Name),
 				FSType:     rd.FSType,
 				TotalGB:    float64(rd.Total) / (1024 * 1024 * 1024),
 				FreeGB:     float64(rd.Free) / (1024 * 1024 * 1024),
-				UsedPct:    float64(rd.Total-rd.Free) / float64(rd.Total) * 100,
+				UsedPct:    percent(rd.Total-rd.Free, rd.Total),
 			}},
-		}
-		disks = append(disks, rde)
+		})
 	}
 
 	for i := range disks {
 		if !disks[i].IsRAMDisk {
-			w := collectSmartWindows(ctx, &disks[i])
-			warns = append(warns, w...)
+			warns = append(warns, collectSmartWindows(ctx, &disks[i])...)
 		}
 	}
 
 	return &Info{Disks: disks}, warns, nil
+}
+
+func percent(part, total uint64) float64 {
+	if total == 0 {
+		return 0
+	}
+	return float64(part) / float64(total) * 100
+}
+
+func hiddenPartition(wp wmiPartition) PartitionInfo {
+	return PartitionInfo{
+		Name:    wp.Name,
+		FSType:  classifyPartType(wp.Type),
+		TotalGB: float64(wp.SizeBytes) / (1024 * 1024 * 1024),
+		Type:    wpDescription(wp),
+		Hidden:  true,
+	}
 }
 
 type ramDisk struct {
@@ -216,93 +219,24 @@ type ramDisk struct {
 func detectRAMDisks(ctx context.Context, usageByLetter map[string]*disk.UsageStat, driveToDisk map[string]int) []ramDisk {
 	var result []ramDisk
 
-	letters := make(map[string]bool)
-	for letter := range usageByLetter {
-		letters[letter] = true
-	}
-
-	raw := queryWMIList(ctx, "logicaldisk", "get", "DeviceID,Description,FileSystem,Size,FreeSpace,VolumeName")
-	if raw == "" {
-		return result
-	}
-
-	type ldInfo struct {
-		DeviceID    string
-		Description string
-		FileSystem  string
-		Size        uint64
-		FreeSpace   uint64
-		VolumeName  string
-	}
-
-	var entries []ldInfo
-	var cur *ldInfo
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if cur != nil {
-				entries = append(entries, *cur)
-				cur = nil
-			}
+	for _, rec := range wmi.QueryRecordsLive(ctx, "Win32_LogicalDisk",
+		"DeviceID,Description,FileSystem,Size,VolumeName,FreeSpace", "") {
+		letter := strings.TrimSuffix(strings.TrimSpace(rec["DeviceID"]), ":")
+		if !strings.Contains(strings.ToUpper(rec["Description"]+" "+rec["VolumeName"]), "RAM") {
 			continue
 		}
-		if cur == nil {
-			cur = &ldInfo{}
+		if _, mapped := driveToDisk[letter]; mapped {
+			continue
 		}
-		if v := extractTag(line, "DeviceID="); v != "" {
-			cur.DeviceID = v
-		}
-		if v := extractTag(line, "Description="); v != "" {
-			cur.Description = v
-		}
-		if v := extractTag(line, "FileSystem="); v != "" {
-			cur.FileSystem = v
-		}
-		if v := extractTag(line, "Size="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.Size)
-		}
-		if v := extractTag(line, "FreeSpace="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.FreeSpace)
-		}
-		if v := extractTag(line, "VolumeName="); v != "" {
-			cur.VolumeName = v
-		}
+		result = append(result, ramDisk{
+			Name:   letter,
+			FSType: rec["FileSystem"],
+			Total:  parseUint(rec["Size"]),
+			Free:   parseUint(rec["FreeSpace"]),
+		})
+		delete(usageByLetter, letter)
 	}
-	if cur != nil {
-		entries = append(entries, *cur)
-	}
-
-	for _, e := range entries {
-		letter := strings.TrimSuffix(strings.TrimSpace(e.DeviceID), ":")
-		upper := strings.ToUpper(e.Description + " " + e.VolumeName)
-		isRAM := strings.Contains(upper, "RAM")
-
-		if isRAM {
-			if _, inMap := driveToDisk[letter]; inMap {
-				continue
-			}
-			result = append(result, ramDisk{
-				Name:   letter,
-				FSType: e.FileSystem,
-				Total:  e.Size,
-				Free:   e.FreeSpace,
-			})
-			delete(usageByLetter, letter)
-		}
-	}
-
 	return result
-}
-
-
-func wmiDiskSizeByNum(disks []wmiDisk, num int) uint64 {
-	for _, wd := range disks {
-		if wd.Index == num {
-			return wd.Size
-		}
-	}
-	return 0
 }
 
 func wmiDiskToInfo(wd wmiDisk) DiskInfo {
@@ -311,30 +245,101 @@ func wmiDiskToInfo(wd wmiDisk) DiskInfo {
 		DeviceName:       fmt.Sprintf("pd%d", wd.Index),
 		Model:            wd.Model,
 		Serial:           wd.Serial,
-		MediaType:        classifyMedia(wd.MediaType, wd.InterfaceType, wd.Model),
+		MediaType:        mediaType(wd),
+		Interface:        interfaceName(wd),
 		FirmwareRevision: wd.Firmware,
 		BytesPerSector:   wd.BytesPerSec,
 		TotalSectors:     wd.TotalSectors,
+		RPM:              wd.SpindleRPM,
 		PNPID:            wd.PNPID,
-	}
-	if wd.Status != "" {
-		d.Health = wd.Status
-		if wd.Status == "OK" {
-			d.HealthPct = 100
-		} else {
-			d.HealthPct = 10
-		}
-	} else {
-		d.Health = "Unknown"
-		d.HealthPct = 0
+		Health:           wd.Status, // OS verdict, verbatim
 	}
 	if wd.Size > 0 {
 		d.SizeGB = float64(wd.Size) / (1024 * 1024 * 1024)
 	}
-	if iface := classifyInterface(wd.InterfaceType, wd.PNPID, wd.Model); iface != "" {
-		d.Interface = iface
-	}
 	return d
+}
+
+func findWMIByDiskNumber(disks []wmiDisk, num int) DiskInfo {
+	for _, wd := range disks {
+		if wd.Index == num {
+			return wmiDiskToInfo(wd)
+		}
+	}
+	return DiskInfo{DiskNumber: num, DeviceName: fmt.Sprintf("pd%d", num)}
+}
+
+// mediaType prefers the MSFT_PhysicalDisk numeric code (authoritative); it only
+// falls back to string sniffing for unambiguous cases and otherwise returns ""
+// rather than guessing HDD.
+func mediaType(wd wmiDisk) string {
+	switch wd.MSFTMediaCode {
+	case 3:
+		return "HDD"
+	case 4:
+		return "SSD"
+	case 5:
+		return "SCM"
+	}
+	upper := strings.ToUpper(wd.MediaType + " " + wd.InterfaceType + " " + wd.Model)
+	switch {
+	case strings.Contains(upper, "SSD"), strings.Contains(upper, "NVME"):
+		return "SSD"
+	case strings.Contains(upper, "USB"), strings.Contains(upper, "REMOVABLE"):
+		return "USB"
+	default:
+		return ""
+	}
+}
+
+// interfaceName prefers the MSFT_PhysicalDisk BusType code; falls back to the
+// raw Win32_DiskDrive.InterfaceType (verbatim), else "".
+func interfaceName(wd wmiDisk) string {
+	if name := busTypeName(wd.MSFTBusType); name != "" {
+		return name
+	}
+	switch wd.InterfaceType {
+	case "IDE", "SCSI", "USB", "SATA", "SAS", "1394":
+		return wd.InterfaceType
+	}
+	if strings.Contains(strings.ToUpper(wd.PNPID+" "+wd.Model), "NVME") {
+		return "NVMe"
+	}
+	return ""
+}
+
+// busTypeName decodes MSFT_PhysicalDisk.BusType (Storage Management API).
+func busTypeName(code int) string {
+	switch code {
+	case 1:
+		return "SCSI"
+	case 3:
+		return "ATA"
+	case 4:
+		return "IEEE 1394"
+	case 7:
+		return "USB"
+	case 8:
+		return "RAID"
+	case 9:
+		return "iSCSI"
+	case 10:
+		return "SAS"
+	case 11:
+		return "SATA"
+	case 12:
+		return "SD"
+	case 13:
+		return "MMC"
+	case 17:
+		return "NVMe"
+	case 18:
+		return "SCM"
+	case 19:
+		return "UFS"
+	default:
+		return ""
+	}
 }
 
 func classifyPartType(partType string) string {
@@ -348,47 +353,85 @@ func classifyPartType(partType string) string {
 	return ""
 }
 
-func queryWMIPartitions(ctx context.Context) []wmiPartition {
-	raw := queryWMIList(ctx, "partition", "get", "DiskIndex,Name,Size,Type,Description")
-	if raw == "" {
+// ---- WMI queries -----------------------------------------------------------
+
+func queryWMIDisks(ctx context.Context) []wmiDisk {
+	recs := wmi.QueryRecordsLive(ctx, "Win32_DiskDrive",
+		"Index,Model,SerialNumber,MediaType,Size,InterfaceType,FirmwareRevision,BytesPerSector,TotalSectors,PNPDeviceID,Status", "")
+	if len(recs) == 0 {
 		return nil
 	}
 
-	var result []wmiPartition
-	var cur *wmiPartition
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if cur != nil {
-				result = append(result, *cur)
-				cur = nil
-			}
+	msft := queryMSFTPhysicalDisks(ctx)
+
+	disks := make([]wmiDisk, 0, len(recs))
+	for _, r := range recs {
+		idx := parseInt(r["Index"], -1)
+		wd := wmiDisk{
+			Index:         idx,
+			Model:         strings.TrimSpace(r["Model"]),
+			Serial:        strings.TrimSpace(r["SerialNumber"]),
+			MediaType:     strings.TrimSpace(r["MediaType"]),
+			Size:          parseUint(r["Size"]),
+			InterfaceType: strings.TrimSpace(r["InterfaceType"]),
+			Firmware:      strings.TrimSpace(r["FirmwareRevision"]),
+			BytesPerSec:   int(parseUint(r["BytesPerSector"])),
+			TotalSectors:  parseUint(r["TotalSectors"]),
+			PNPID:         strings.TrimSpace(r["PNPDeviceID"]),
+			Status:        strings.TrimSpace(r["Status"]),
+		}
+		if m, ok := msft[idx]; ok {
+			wd.MSFTMediaCode = m.mediaCode
+			wd.MSFTBusType = m.busType
+			wd.SpindleRPM = m.spindleRPM
+		}
+		disks = append(disks, wd)
+	}
+	return disks
+}
+
+type msftPhys struct {
+	mediaCode  int
+	busType    int
+	spindleRPM int
+}
+
+func queryMSFTPhysicalDisks(ctx context.Context) map[int]msftPhys {
+	out := make(map[int]msftPhys)
+	// Not present before Windows 8 / Server 2012 — an empty result is fine.
+	for _, r := range wmi.QueryRecordsLive(ctx, "MSFT_PhysicalDisk",
+		"DeviceId,MediaType,BusType,SpindleSpeed", `root\Microsoft\Windows\Storage`) {
+		id := parseInt(r["DeviceId"], -1)
+		if id < 0 {
 			continue
 		}
-		if cur == nil {
-			cur = &wmiPartition{DiskIndex: -1}
+		spindle := parseInt(r["SpindleSpeed"], 0)
+		// 0xFFFFFFFF means "unknown" for SpindleSpeed.
+		if spindle == int(^uint32(0)) || spindle < 0 {
+			spindle = 0
 		}
-		if v := extractTag(line, "DiskIndex="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.DiskIndex)
-		}
-		if v := extractTag(line, "Name="); v != "" {
-			cur.Name = v
-		}
-		if v := extractTag(line, "Size="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.SizeBytes)
-		}
-		if v := extractTag(line, "Type="); v != "" {
-			cur.Type = v
-		}
-		if v := extractTag(line, "Description="); v != "" {
-			cur.Description = v
+		out[id] = msftPhys{
+			mediaCode:  parseInt(r["MediaType"], 0),
+			busType:    parseInt(r["BusType"], 0),
+			spindleRPM: spindle,
 		}
 	}
-	if cur != nil {
-		result = append(result, *cur)
-	}
+	return out
+}
 
+func queryWMIPartitions(ctx context.Context) []wmiPartition {
+	var result []wmiPartition
+	for _, r := range wmi.QueryRecordsLive(ctx, "Win32_DiskPartition",
+		"DiskIndex,Index,Name,Size,Type,Description", "") {
+		result = append(result, wmiPartition{
+			DiskIndex:   parseInt(r["DiskIndex"], -1),
+			PartIndex:   parseInt(r["Index"], -1),
+			Name:        strings.TrimSpace(r["Name"]),
+			SizeBytes:   parseUint(r["Size"]),
+			Type:        strings.TrimSpace(r["Type"]),
+			Description: strings.TrimSpace(r["Description"]),
+		})
+	}
 	return result
 }
 
@@ -405,134 +448,57 @@ func buildDriveToDiskMap(ctx context.Context) (map[string]int, map[string]string
 			partRefToLetter[partRef] = letter
 		}
 	}
-
 	return driveToDisk, partRefToLetter
 }
+
+// queryDiskToPartitionMap maps "diskIdx,partIdx" -> diskIdx from the
+// Win32_DiskDriveToDiskPartition association (Antecedent=drive, Dependent=partition).
+func queryDiskToPartitionMap(ctx context.Context) map[string]int {
+	result := make(map[string]int)
+	for _, r := range wmi.QueryRecordsLive(ctx, "Win32_DiskDriveToDiskPartition",
+		"Antecedent,Dependent", "") {
+		diskIdx := parsePhysicalDrive(r["Antecedent"])
+		partIdx := parsePartitionNumber(r["Dependent"])
+		if diskIdx < 0 || partIdx < 0 {
+			continue
+		}
+		result[partKey(diskIdx, partIdx)] = diskIdx
+	}
+	return result
+}
+
+// queryPartitionToLetterMap maps "diskIdx,partIdx" -> drive letter from the
+// Win32_LogicalDiskToPartition association (Antecedent=partition, Dependent=logical disk).
+func queryPartitionToLetterMap(ctx context.Context) map[string]string {
+	result := make(map[string]string)
+	for _, r := range wmi.QueryRecordsLive(ctx, "Win32_LogicalDiskToPartition",
+		"Antecedent,Dependent", "") {
+		diskIdx, partIdx := parseDiskAndPartition(r["Antecedent"])
+		letter := extractDriveLetter(r["Dependent"])
+		if diskIdx < 0 || letter == "" {
+			continue
+		}
+		result[partKey(diskIdx, partIdx)] = letter
+	}
+	return result
+}
+
+// ---- association __PATH string parsers -----------------------------------
 
 func wpDescription(wp wmiPartition) string {
 	if wp.Description != "" {
 		return wp.Description
 	}
-	if wp.Type != "" {
-		return wp.Type
-	}
-	return ""
+	return wp.Type
 }
 
-func partRefKey(partName string) string {
-	if strings.Contains(partName, "#") {
-		partName = strings.Replace(partName, "Disk #", "", 1)
-		partName = strings.Replace(partName, "Partition #", "", 1)
-		parts := strings.SplitN(partName, ",", 2)
-		if len(parts) == 2 {
-			return strings.TrimSpace(parts[0]) + "," + strings.TrimSpace(parts[1])
+func leadingDigits(s string) string {
+	for i, ch := range s {
+		if ch < '0' || ch > '9' {
+			return s[:i]
 		}
 	}
-	return partName
-}
-
-func queryDiskToPartitionMap(ctx context.Context) map[string]int {
-	result := make(map[string]int)
-	raw := queryWMIList(ctx, "path", "Win32_DiskDriveToDiskPartition", "get", "Antecedent,Dependent")
-	if raw == "" {
-		return result
-	}
-
-	var curDisk, curPart int
-	diskFound, partFound := false, false
-
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if diskFound || partFound {
-				diskFound, partFound = false, false
-				key := fmt.Sprintf("%d,%d", curDisk, curPart)
-				result[key] = curDisk
-			}
-			continue
-		}
-
-		if v := extractTag(line, "Antecedent="); v != "" {
-			curDisk = parsePhysicalDrive(v)
-			diskFound = true
-		}
-		if v := extractTag(line, "Dependent="); v != "" {
-			if n := parsePartitionNumber(v); n >= 0 {
-				curPart = n
-				partFound = true
-			}
-		}
-	}
-	if diskFound || partFound {
-		key := fmt.Sprintf("%d,%d", curDisk, curPart)
-		result[key] = curDisk
-	}
-
-	return result
-}
-
-func queryPartitionToLetterMap(ctx context.Context) map[string]string {
-	result := make(map[string]string)
-	raw := queryWMIList(ctx, "path", "Win32_LogicalDiskToPartition", "get", "Antecedent,Dependent")
-	if raw == "" {
-		return result
-	}
-
-	var curDisk, curPart int
-	var curLetter string
-	partFound, letterFound := false, false
-
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if partFound && letterFound {
-				key := fmt.Sprintf("%d,%d", curDisk, curPart)
-				result[key] = curLetter
-				partFound, letterFound = false, false
-			}
-			continue
-		}
-
-		if v := extractTag(line, "Antecedent="); v != "" {
-			if d, p := parseDiskAndPartition(v); d >= 0 {
-				curDisk = d
-				curPart = p
-				partFound = true
-			}
-		}
-		if v := extractTag(line, "Dependent="); v != "" {
-			curLetter = extractDriveLetter(v)
-			if curLetter != "" {
-				letterFound = true
-			}
-		}
-	}
-	if partFound && letterFound {
-		key := fmt.Sprintf("%d,%d", curDisk, curPart)
-		result[key] = curLetter
-	}
-
-	return result
-}
-
-func queryWMIList(ctx context.Context, args ...string) string {
-	cmd := exec.CommandContext(ctx, "wmic", args...)
-	cmd.Args = append(cmd.Args, "/format:list")
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return string(out)
-}
-
-func extractTag(line, prefix string) string {
-	idx := strings.Index(line, prefix)
-	if idx < 0 {
-		return ""
-	}
-	return strings.TrimSpace(line[idx+len(prefix):])
+	return s
 }
 
 func parsePhysicalDrive(value string) int {
@@ -540,17 +506,7 @@ func parsePhysicalDrive(value string) int {
 	if idx < 0 {
 		return -1
 	}
-	rest := value[idx+len("PHYSICALDRIVE"):]
-	numStr := ""
-	for _, ch := range rest {
-		if ch >= '0' && ch <= '9' {
-			numStr += string(ch)
-		} else {
-			break
-		}
-	}
-	n, _ := strconv.Atoi(numStr)
-	return n
+	return parseInt(leadingDigits(value[idx+len("PHYSICALDRIVE"):]), -1)
 }
 
 func parsePartitionNumber(value string) int {
@@ -558,17 +514,7 @@ func parsePartitionNumber(value string) int {
 	if idx < 0 {
 		return -1
 	}
-	rest := value[idx+len("Partition #"):]
-	numStr := ""
-	for _, ch := range rest {
-		if ch >= '0' && ch <= '9' {
-			numStr += string(ch)
-		} else {
-			break
-		}
-	}
-	n, _ := strconv.Atoi(numStr)
-	return n
+	return parseInt(leadingDigits(value[idx+len("Partition #"):]), -1)
 }
 
 func parseDiskAndPartition(value string) (int, int) {
@@ -577,28 +523,8 @@ func parseDiskAndPartition(value string) (int, int) {
 	if diskIdx < 0 || partIdx < 0 {
 		return -1, -1
 	}
-
-	diskStr := ""
-	for _, ch := range value[diskIdx+len("Disk #"):] {
-		if ch >= '0' && ch <= '9' {
-			diskStr += string(ch)
-		} else {
-			break
-		}
-	}
-
-	partStr := ""
-	for _, ch := range value[partIdx+len("Partition #"):] {
-		if ch >= '0' && ch <= '9' {
-			partStr += string(ch)
-		} else {
-			break
-		}
-	}
-
-	d, _ := strconv.Atoi(diskStr)
-	p, _ := strconv.Atoi(partStr)
-	return d, p
+	return parseInt(leadingDigits(value[diskIdx+len("Disk #"):]), -1),
+		parseInt(leadingDigits(value[partIdx+len("Partition #"):]), -1)
 }
 
 func extractDriveLetter(value string) string {
@@ -611,163 +537,48 @@ func extractDriveLetter(value string) string {
 	if end < 0 {
 		return ""
 	}
-	val := rest[:end]
-	return strings.TrimSuffix(strings.TrimSuffix(val, ":"), ":")
+	return strings.TrimSuffix(rest[:end], ":")
 }
 
-func queryWMIDisks(ctx context.Context) []wmiDisk {
-	raw := queryWMIList(ctx, "diskdrive", "get",
-		"Index,Model,SerialNumber,MediaType,Size,InterfaceType,FirmwareRevision,BytesPerSector,TotalSectors,PNPDeviceID,Status")
-	if raw == "" {
-		return nil
-	}
+// ---- small parse helpers -------------------------------------------------
 
-	return parseWMIListDisks(raw)
+func parseInt(s string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+		return n
+	}
+	return def
 }
 
-func parseWMIListDisks(raw string) []wmiDisk {
-	var disks []wmiDisk
-	var cur *wmiDisk
-
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if cur != nil {
-				disks = append(disks, *cur)
-				cur = nil
-			}
-			continue
-		}
-
-		if cur == nil {
-			cur = &wmiDisk{Index: -1}
-		}
-
-		if v := extractTag(line, "Index="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.Index)
-		}
-		if v := extractTag(line, "Model="); v != "" {
-			cur.Model = v
-		}
-		if v := extractTag(line, "SerialNumber="); v != "" {
-			cur.Serial = v
-		}
-		if v := extractTag(line, "MediaType="); v != "" {
-			cur.MediaType = v
-		}
-		if v := extractTag(line, "Size="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.Size)
-		}
-		if v := extractTag(line, "InterfaceType="); v != "" {
-			cur.InterfaceType = v
-		}
-		if v := extractTag(line, "FirmwareRevision="); v != "" {
-			cur.Firmware = v
-		}
-		if v := extractTag(line, "BytesPerSector="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.BytesPerSec)
-		}
-		if v := extractTag(line, "TotalSectors="); v != "" {
-			fmt.Sscanf(v, "%d", &cur.TotalSectors)
-		}
-		if v := extractTag(line, "PNPDeviceID="); v != "" {
-			cur.PNPID = v
-		}
-		if v := extractTag(line, "Status="); v != "" {
-			cur.Status = v
-		}
-	}
-	if cur != nil {
-		disks = append(disks, *cur)
-	}
-
-	return disks
-}
-
-func findWMIByDiskNumber(disks []wmiDisk, num int) DiskInfo {
-	for _, wd := range disks {
-		if wd.Index == num {
-			return wmiDiskToInfo(wd)
-		}
-	}
-	return DiskInfo{}
-}
-
-func classifyInterface(ifaceType, pnpID, model string) string {
-	upper := strings.ToUpper(ifaceType + " " + pnpID + " " + model)
-	if strings.Contains(upper, "NVME") {
-		return "NVMe"
-	}
-	if strings.Contains(upper, "USB") {
-		return "USB"
-	}
-	return "SATA"
-}
-
-func classifyMedia(mediaType, ifaceType, model string) string {
-	upper := strings.ToUpper(mediaType + " " + ifaceType + " " + model)
-	if strings.Contains(upper, "SSD") || strings.Contains(upper, "NVME") {
-		return "SSD"
-	}
-	if strings.Contains(upper, "USB") || strings.Contains(upper, "REMOVABLE") {
-		return "USB"
-	}
-	isSSD := strings.Contains(upper, "KINGSTON") ||
-		(strings.Contains(upper, "SAMSUNG") && strings.Contains(upper, "EVO")) ||
-		strings.Contains(upper, "CRUCIAL") ||
-		strings.Contains(upper, "WDS") ||
-		(strings.Contains(upper, "SANDISK") && strings.Contains(upper, "SSD"))
-	if isSSD {
-		return "SSD"
-	}
-	return "HDD"
-}
-
-func detectInterface(iface, model string, sizeGB int) string {
-	if iface != "" {
-		return iface
-	}
-	upper := strings.ToUpper(model)
-	if strings.Contains(upper, "NVME") {
-		return "NVMe"
-	}
-	return "SATA"
-}
-
-func diskName(num int) string {
-	return fmt.Sprintf("Disk %d", num)
+func parseUint(s string) uint64 {
+	n, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	return n
 }
 
 func collectSmartWindows(ctx context.Context, d *DiskInfo) []output.Warning {
 	target := ""
-	if len(d.Partitions) > 0 {
-		for _, p := range d.Partitions {
-			if !p.Hidden && p.MountPoint != "" {
-				target = p.MountPoint
-				break
-			}
+	for _, p := range d.Partitions {
+		if !p.Hidden && p.MountPoint != "" {
+			target = p.MountPoint
+			break
 		}
 	}
 	if target == "" {
-		if d.DeviceName != "" {
-			target = "/dev/" + d.DeviceName
-		} else {
+		if d.DeviceName == "" {
 			return nil
 		}
+		target = "/dev/" + d.DeviceName
 	}
 	if !strings.HasPrefix(target, "/dev/") && !strings.HasSuffix(target, ":") {
 		target += ":"
 	}
 
-	smartCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	smartCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	out, _, err := ExecSmartctl(smartCtx, "-A", target)
 	if err != nil {
 		return nil
 	}
-
 	parseSmartOutput(string(out), d)
 	return nil
 }

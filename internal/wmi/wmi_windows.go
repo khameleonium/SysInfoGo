@@ -1,93 +1,183 @@
 package wmi
 
 import (
-	"bufio"
 	"context"
-	"os/exec"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
+
+	ole "github.com/go-ole/go-ole"
+	"github.com/go-ole/go-ole/oleutil"
 )
 
 var (
 	cacheMutex sync.RWMutex
-	cacheMap   = make(map[string]string)
+	cacheMap   = make(map[string][]map[string]string)
+
+	// comMutex serialises WMI access. COM apartments are per-thread and the
+	// collectors query WMI from several goroutines at once; serialising here is
+	// simpler and safer than juggling apartments, and WMI calls are cheap.
+	comMutex sync.Mutex
 )
 
-func isDynamicQuery(args []string) bool {
-	for _, arg := range args {
-		argLower := strings.ToLower(arg)
-		if strings.Contains(argLower, "battery") || strings.Contains(argLower, "thermal") || strings.Contains(argLower, "temperature") {
-			return true
+// HRESULT codes from CoInitializeEx we treat as "COM already usable".
+const (
+	sFalse          = 0x00000001
+	rpcEChangedMode = 0x80010106
+)
+
+// comQuery runs a WQL query through go-ole and returns each row as a
+// field->string map. It is the single native entry point to WMI.
+func comQuery(namespace, wql string, fields []string) ([]map[string]string, error) {
+	comMutex.Lock()
+	defer comMutex.Unlock()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	needUninit := true
+	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
+		oe, ok := err.(*ole.OleError)
+		if !ok {
+			return nil, err
+		}
+		switch oe.Code() {
+		case sFalse:
+			// already initialised on this thread; still balance with Uninitialize
+		case rpcEChangedMode:
+			needUninit = false // COM up in another mode, use as-is
+		default:
+			return nil, err
 		}
 	}
-	return false
-}
-
-// QueryList executes wmic with the given args and /format:list, returning the raw output string.
-func QueryList(ctx context.Context, args ...string) string {
-	key := strings.Join(args, " ")
-	isDynamic := isDynamicQuery(args)
-
-	if !isDynamic {
-		cacheMutex.RLock()
-		if val, ok := cacheMap[key]; ok {
-			cacheMutex.RUnlock()
-			return val
-		}
-		cacheMutex.RUnlock()
+	if needUninit {
+		defer ole.CoUninitialize()
 	}
 
-	cmd := exec.CommandContext(ctx, "wmic", args...)
-	cmd.Args = append(cmd.Args, "/format:list")
-	out, err := cmd.Output()
+	if namespace == "" {
+		namespace = `root\cimv2`
+	}
+
+	locator, err := oleutil.CreateObject("WbemScripting.SWbemLocator")
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	res := string(out)
+	defer locator.Release()
 
-	if !isDynamic && res != "" {
-		cacheMutex.Lock()
-		cacheMap[key] = res
-		cacheMutex.Unlock()
+	wmiDisp, err := locator.QueryInterface(ole.IID_IDispatch)
+	if err != nil {
+		return nil, err
 	}
+	defer wmiDisp.Release()
 
-	return res
-}
-
-// ExtractTag extracts the value for a specific tag (e.g. "Name=") from a WMI list output line.
-func ExtractTag(line, prefix string) string {
-	idx := strings.Index(line, prefix)
-	if idx < 0 {
-		return ""
+	svcRaw, err := oleutil.CallMethod(wmiDisp, "ConnectServer", ".", namespace)
+	if err != nil {
+		return nil, err
 	}
-	return strings.TrimSpace(line[idx+len(prefix):])
-}
+	service := svcRaw.ToIDispatch()
+	defer service.Release()
 
-// ParseList parses a block of /format:list output into a map of maps or list of maps.
-func ParseList(raw string) []map[string]string {
-	var results []map[string]string
-	var current map[string]string
+	rowsRaw, err := oleutil.CallMethod(service, "ExecQuery", wql)
+	if err != nil {
+		return nil, err
+	}
+	rows := rowsRaw.ToIDispatch()
+	defer rows.Release()
 
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			if len(current) > 0 {
-				results = append(results, current)
-				current = nil
-			}
+	countVar, err := oleutil.GetProperty(rows, "Count")
+	if err != nil {
+		return nil, err
+	}
+	count := int(countVar.Val)
+
+	records := make([]map[string]string, 0, count)
+	for i := 0; i < count; i++ {
+		itemRaw, err := oleutil.CallMethod(rows, "ItemIndex", i)
+		if err != nil {
 			continue
 		}
-		if current == nil {
-			current = make(map[string]string)
+		item := itemRaw.ToIDispatch()
+
+		rec := make(map[string]string, len(fields))
+		for _, f := range fields {
+			prop, err := oleutil.GetProperty(item, f)
+			if err != nil {
+				continue
+			}
+			if v := prop.Value(); v != nil {
+				rec[f] = strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+			prop.Clear()
 		}
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			current[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		item.Release()
+
+		if len(rec) > 0 {
+			records = append(records, rec)
 		}
 	}
-	if len(current) > 0 {
-		results = append(results, current)
+	return records, nil
+}
+
+// isDynamicQuery returns true for classes whose data changes at runtime and so
+// must never be served from the process-lifetime cache.
+func isDynamicQuery(class string) bool {
+	lower := strings.ToLower(class)
+	return strings.Contains(lower, "battery") ||
+		strings.Contains(lower, "thermal") ||
+		strings.Contains(lower, "temperature") ||
+		strings.Contains(lower, "sensor") ||
+		strings.Contains(lower, "fan")
+}
+
+func splitFields(fields string) []string {
+	list := strings.Split(fields, ",")
+	for i := range list {
+		list[i] = strings.TrimSpace(list[i])
 	}
-	return results
+	return list
+}
+
+// QueryRecords executes a WMI query and returns each row as a field->string map.
+// It is the native replacement for spawning wmic.exe.
+//
+//   - class:     WMI class name, e.g. "Win32_Processor"
+//   - fields:    comma-separated property names, e.g. "L2CacheSize,MaxClockSpeed"
+//   - namespace: WMI namespace, e.g. `root\cimv2` (empty defaults to root\cimv2)
+//
+// Results for static classes are cached for the process lifetime; classes whose
+// data changes (battery, sensors, fans) are always queried live. Use
+// QueryRecordsLive for data that changes but is not covered by isDynamicQuery
+// (e.g. disk topology).
+func QueryRecords(ctx context.Context, class, fields, namespace string) []map[string]string {
+	if isDynamicQuery(class) {
+		return QueryRecordsLive(ctx, class, fields, namespace)
+	}
+
+	cacheKey := namespace + "|" + class + "|" + fields
+	cacheMutex.RLock()
+	val, ok := cacheMap[cacheKey]
+	cacheMutex.RUnlock()
+	if ok {
+		return val
+	}
+
+	records := QueryRecordsLive(ctx, class, fields, namespace)
+	if len(records) > 0 {
+		cacheMutex.Lock()
+		cacheMap[cacheKey] = records
+		cacheMutex.Unlock()
+	}
+	return records
+}
+
+// QueryRecordsLive is QueryRecords without any caching.
+func QueryRecordsLive(_ context.Context, class, fields, namespace string) []map[string]string {
+	fieldList := splitFields(fields)
+	wql := fmt.Sprintf("SELECT %s FROM %s", strings.Join(fieldList, ", "), class)
+	records, err := comQuery(namespace, wql, fieldList)
+	if err != nil {
+		return nil
+	}
+	return records
 }

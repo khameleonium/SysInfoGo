@@ -34,6 +34,11 @@ func (a *App) showSmartData(deviceName, model string) {
 
 		report := storage.GetSmartReportForDevice(ctx, deviceName)
 
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 		a.app.QueueUpdateDraw(func() {
 			tv.SetText(report)
 		})
@@ -154,6 +159,11 @@ func (a *App) showDiagnosticModal() {
 		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[1m", "[::b]")
 		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[0m", "[white]")
 
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 		a.app.QueueUpdateDraw(func() {
 			tv.SetText(reportTxt)
 		})

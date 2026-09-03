@@ -1,1040 +1,620 @@
-let localeDict = {};
-let currentData = null;
-let showAllProcesses = false;
+'use strict';
 
-window.T = function(key) {
-    return localeDict[key] || key;
-};
+/* ------------------------------------------------------------------ *
+ * SysInfoGo dashboard front-end.
+ * No external dependencies: the line charts are drawn on a <canvas>
+ * so the page works on an offline / air-gapped machine.
+ * ------------------------------------------------------------------ */
 
-window.toggleProcesses = function() {
-    showAllProcesses = !showAllProcesses;
-    if (currentData && currentData.processes) {
-        renderProcesses(currentData.processes);
-    }
-};
+// ---- i18n -----------------------------------------------------------
+let DICT = {};
+const T = (k) => (DICT && DICT[k]) || k;
 
-function translateDOM() {
-    document.querySelectorAll('[data-i18n]').forEach(el => {
-        el.textContent = T(el.getAttribute('data-i18n'));
+function translateStaticDOM() {
+    document.querySelectorAll('[data-i18n]').forEach((n) => {
+        n.textContent = T(n.getAttribute('data-i18n'));
     });
 }
 
-document.addEventListener('DOMContentLoaded', async () => {
-    // Load locale
+// ---- tiny DOM helpers --------------------------------------------------
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const esc = (s) =>
+    String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+
+// Build an element from a tag, an attribute object and children.
+function el(tag, attrs, ...kids) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+        if (v === false || v === null || v === undefined) continue;
+        if (k === 'class') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k === 'html') node.innerHTML = v; // callers pass only escaped/static html
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+        else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+        else node.setAttribute(k, v);
+    }
+    for (const kid of kids.flat()) {
+        if (kid === null || kid === undefined || kid === false) continue;
+        node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    }
+    return node;
+}
+
+function kv(key, value, valueClass) {
+    return el('div', { class: 'kv-pair' },
+        el('span', { class: 'kv-key', text: key }),
+        el('span', { class: 'kv-val ' + (valueClass || ''), text: value }));
+}
+
+function progress(pct, left, right) {
+    pct = Math.max(0, Math.min(100, pct || 0));
+    const cls = pct > 90 ? 'bg-danger' : pct > 75 ? 'bg-warn' : 'bg-accent';
+    return el('div', {},
+        el('div', { class: 'kv-pair', style: { fontSize: '0.8rem' } },
+            el('span', { text: left }),
+            el('span', { text: `${right ? right + '  ' : ''}(${pct.toFixed(1)}%)` })),
+        el('div', { class: 'progress-container' },
+            el('div', { class: 'progress-bar ' + cls, style: { width: pct + '%' } })));
+}
+
+function setCard(id, ...children) {
+    const body = $('#content-' + id);
+    if (!body) return;
+    const card = $('#card-' + id);
+    if (card) card.style.display = 'flex'; // cpu/memory share #card-cpuram
+    body.replaceChildren(...children.flat().filter(Boolean));
+}
+
+// ---- formatting -----------------------------------------------------
+function fmtGB(gb) {
+    if (!gb) return '0';
+    return gb < 1 ? (gb * 1024).toFixed(1) + ' MB' : gb.toFixed(2) + ' GB';
+}
+function fmtBytes(b) {
+    if (!b) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(b) / Math.log(1024));
+    return (b / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+const tempClass = (c) => (c > 80 ? 'color-danger' : c > 65 ? 'color-warn' : 'color-ok');
+
+// ================================================================== //
+//  History: real timestamps, no synthetic padding.                    //
+// ================================================================== //
+const MAX_POINTS = 120;
+const history = {}; // key -> [{t: ms, v: number}]
+
+function pushHistory(key, value, tMs) {
+    const arr = history[key] || (history[key] = []);
+    arr.push({ t: tMs, v: value });
+    if (arr.length > MAX_POINTS) arr.shift();
+}
+
+function recordHistory(d, tMs) {
+    (d.network?.interfaces || []).forEach((i) => {
+        const v = (i.speed_recv_mbps || 0) + (i.speed_sent_mbps || 0);
+        pushHistory('net:' + i.name, v, tMs);
+    });
+    if (d.cpu?.package_temp > 0) pushHistory('temp:cpu', d.cpu.package_temp, tMs);
+    if (d.cpu?.fan_speed_rpm > 0) pushHistory('fan:cpu', d.cpu.fan_speed_rpm, tMs);
+    (d.gpu?.gpus || []).forEach((g) => {
+        if (g.temp_c > 0) pushHistory('temp:gpu:' + g.name, g.temp_c, tMs);
+        const f = g.fan_speed_rpm > 0 ? g.fan_speed_rpm : g.fan_speed_pct;
+        if (f > 0) pushHistory('fan:gpu:' + g.name, f, tMs);
+    });
+    (d.storage?.disks || []).forEach((s) => {
+        if (s.temp_c > 0) pushHistory('temp:disk:' + s.model, s.temp_c, tMs);
+    });
+}
+
+// ---- canvas line chart -------------------------------------------------
+function drawChart(canvas, points, opts) {
+    opts = opts || {};
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = canvas.clientWidth || 600;
+    const cssH = canvas.clientHeight || 220;
+    canvas.width = cssW * dpr;
+    canvas.height = cssH * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const padL = 52, padR = 10, padT = 10, padB = 22;
+    const w = cssW - padL - padR;
+    const h = cssH - padT - padB;
+
+    if (!points || points.length < 2) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '13px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(T('Сбор данных…'), cssW / 2, cssH / 2);
+        return;
+    }
+
+    const t0 = points[0].t, t1 = points[points.length - 1].t;
+    const span = Math.max(1, t1 - t0);
+    let vMin = Math.min(...points.map((p) => p.v));
+    let vMax = Math.max(...points.map((p) => p.v));
+    if (opts.zeroBased) vMin = 0;
+    if (vMax === vMin) vMax = vMin + 1;
+    const vpad = (vMax - vMin) * 0.1;
+    vMax += vpad;
+    if (!opts.zeroBased) vMin -= vpad;
+
+    const x = (t) => padL + ((t - t0) / span) * w;
+    const y = (v) => padT + h - ((v - vMin) / (vMax - vMin)) * h;
+
+    // grid + y labels
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+        const gy = padT + (h / 4) * i;
+        ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + w, gy); ctx.stroke();
+        const val = vMax - ((vMax - vMin) / 4) * i;
+        ctx.fillText(opts.fmt ? opts.fmt(val) : val.toFixed(0), padL - 6, gy);
+    }
+    // x labels (relative seconds ago)
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let i = 0; i <= 3; i++) {
+        const gx = padL + (w / 3) * i;
+        const secsAgo = Math.round((t1 - (t0 + (span / 3) * i)) / 1000);
+        ctx.fillText(secsAgo === 0 ? T('сейчас') : `-${secsAgo}s`, gx, padT + h + 4);
+    }
+
+    // area + line
+    const color = opts.color || '#3b82f6';
+    ctx.beginPath();
+    points.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
+    ctx.lineTo(x(t1), padT + h);
+    ctx.lineTo(x(t0), padT + h);
+    ctx.closePath();
+    ctx.fillStyle = color + '22';
+    ctx.fill();
+
+    ctx.beginPath();
+    points.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+}
+
+function sparkline(points, color) {
+    if (!points || points.length < 2) {
+        return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none"></svg>`;
+    }
+    const vs = points.map((p) => p.v);
+    const min = Math.min(...vs), max = Math.max(...vs);
+    const range = max - min || 1;
+    const step = 100 / (points.length - 1);
+    const pts = vs.map((v, i) => `${(i * step).toFixed(1)},${(24 - ((v - min) / range) * 22).toFixed(1)}`).join(' ');
+    return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none">
+        <polygon points="0,26 ${pts} 100,26" fill="${color}22"/>
+        <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
+}
+
+function sparkBox(metricKey, label, valueHtml, valueClass, color, onClick) {
+    const box = el('div', { class: 'spark-box', onclick: onClick });
+    box.append(el('div', { class: 'kv-pair' },
+        el('span', { class: 'kv-key', text: label }),
+        el('span', { class: 'kv-val ' + (valueClass || ''), html: valueHtml })));
+    box.insertAdjacentHTML('beforeend', sparkline(history[metricKey], color));
+    return box;
+}
+
+// ================================================================== //
+//  Modals                                                             //
+// ================================================================== //
+let liveChart = null; // { key, title, unit, color, zeroBased }
+
+function openModal(title, ...body) {
+    $('#modal-title').textContent = title;
+    $('#modal-body').replaceChildren(...body.flat().filter(Boolean));
+    $('#modal-overlay').style.display = 'block';
+    $('#modal').style.display = 'flex';
+}
+function closeModal() {
+    $('#modal-overlay').style.display = 'none';
+    $('#modal').style.display = 'none';
+    liveChart = null;
+}
+window.closeModal = closeModal;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+function openHistoryChart(key, title, unit, color, zeroBased) {
+    liveChart = { key, title, unit, color, zeroBased };
+    const canvas = el('canvas', { id: 'live-canvas' });
+    const wrap = el('div', { class: 'chart-wrap' }, canvas);
+    const stats = el('div', { class: 'chart-stats', id: 'chart-stats' });
+    openModal(title, stats, wrap);
+    renderLiveChart();
+}
+
+function renderLiveChart() {
+    if (!liveChart) return;
+    const canvas = $('#live-canvas');
+    if (!canvas) return;
+    const pts = history[liveChart.key] || [];
+    drawChart(canvas, pts, {
+        color: liveChart.color,
+        zeroBased: liveChart.zeroBased,
+        fmt: (v) => v.toFixed(liveChart.unit === '°C' ? 0 : 1) + (liveChart.unit ? ' ' + liveChart.unit : ''),
+    });
+    const stats = $('#chart-stats');
+    if (stats && pts.length) {
+        const vs = pts.map((p) => p.v);
+        const cur = vs[vs.length - 1];
+        stats.replaceChildren(
+            el('span', {}, el('b', { text: T('Текущее') + ': ' }), `${cur.toFixed(1)} ${liveChart.unit}`),
+            el('span', {}, el('b', { text: T('Макс') + ': ' }), `${Math.max(...vs).toFixed(1)} ${liveChart.unit}`),
+            el('span', {}, el('b', { text: T('Мин') + ': ' }), `${Math.min(...vs).toFixed(1)} ${liveChart.unit}`));
+    }
+}
+
+async function openSmart(device) {
+    openModal('SMART: ' + device, el('div', { text: T('Загрузка…'), style: { textAlign: 'center' } }));
     try {
-        const res = await fetch('/api/locale');
-        if (res.ok) {
-            localeDict = await res.json();
-            translateDOM();
-        }
+        const r = await fetch('api/smart?device=' + encodeURIComponent(device));
+        const txt = await r.text();
+        $('#modal-body').replaceChildren(el('pre', { class: 'pre-box', text: txt }));
     } catch (e) {
-        console.error("Failed to load locale:", e);
+        $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: String(e) }));
     }
+}
+window.openSmart = openSmart;
 
-    const injectedData = document.getElementById('injected-data').textContent.trim();
-    if (injectedData) {
-        // HTML Export mode
-        try {
-            const data = JSON.parse(injectedData);
-            renderData(data);
-        } catch (e) {
-            console.error("Failed to parse injected data:", e);
-        }
-    } else {
-        // Web Server mode
-        document.getElementById('live-badge').style.display = 'inline-block';
-        document.getElementById('export-buttons').style.display = 'flex';
-        fetchData();
-        setInterval(fetchData, 2000);
-    }
-});
-
-async function fetchData() {
+async function openDiagnostic() {
+    openModal(T('Диагностика системы и сенсоров'),
+        el('div', { class: 'color-warn', style: { padding: '30px', textAlign: 'center' }, text: '⌛ ' + T('Сканирование…') }));
     try {
-        const res = await fetch('/api/info');
-        if (res.ok) {
-            const data = await res.json();
-            renderData(data);
-        }
+        const d = await (await fetch('api/diagnostic')).json();
+        const box = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } });
+        box.append(el('div', { class: 'diag-head' },
+            el('span', {}, el('b', { text: T('ОС') + ': ' }), `${d.os} (${d.kernel})`),
+            el('span', {}, el('b', { text: T('Хост') + ': ' }), d.hostname),
+            el('span', { class: d.is_admin ? 'color-ok' : 'color-warn' },
+                el('b', { text: T('Права') + ': ' }),
+                d.is_admin ? T('Администратор / root') : T('Обычный пользователь'))));
+        (d.reports || []).forEach((rep) => {
+            const card = el('div', { class: 'diag-card' }, el('div', { class: 'diag-title', text: rep.component_name }));
+            (rep.checks || []).forEach((ch) => {
+                const st = ch.status === 'FAIL' ? 'fail' : ch.status === 'WARN' ? 'warn' : 'ok';
+                const item = el('div', { class: 'diag-item ' + st },
+                    el('div', { class: 'diag-item-header' },
+                        el('span', { text: ch.name }),
+                        el('span', { class: 'diag-badge ' + st, text: st === 'ok' ? 'OK' : st === 'warn' ? T('ВНИМАНИЕ') : T('ОШИБКА') })));
+                if (ch.value) item.append(el('div', { class: 'diag-value', text: ch.value }));
+                if (ch.error_message) item.append(el('div', { class: 'diag-symptom' }, el('b', { text: T('Симптом') + ': ' }), ch.error_message));
+                if (ch.root_cause) item.append(el('div', { class: 'diag-cause' }, el('b', { text: T('Причина') + ': ' }), ch.root_cause));
+                if (ch.recommendation) {
+                    const rec = el('div', { class: 'diag-solution' }, el('b', { text: T('Решение') + ': ' }));
+                    ch.recommendation.split('\n').forEach((ln, i) => { if (i) rec.append(el('br')); rec.append(ln); });
+                    item.append(rec);
+                }
+                card.append(item);
+            });
+            box.append(card);
+        });
+        $('#modal-body').replaceChildren(box);
     } catch (e) {
-        console.error("Fetch error:", e);
+        $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: T('Не удалось загрузить отчёт') + ': ' + e }));
+    }
+}
+window.openDiagnostic = openDiagnostic;
+
+function openDisplays() {
+    const list = state.data?.gpu?.displays || [];
+    openModal(T('Мониторы и Дисплеи'),
+        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '0.75rem' } },
+            ...list.map((dsp) => {
+                const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title', text: dsp.name }));
+                let res = dsp.resolution || '';
+                if (dsp.refresh_rate > 0) res += ` @ ${dsp.refresh_rate}Hz`;
+                if (res) c.append(kv(T('Разрешение'), res));
+                c.append(kv(T('Тип'), dsp.is_virtual ? T('Виртуальный/Софтверный') : T('Физический'),
+                    dsp.is_virtual ? 'color-warn' : 'color-ok'));
+                if (dsp.gpu_name) c.append(kv('GPU', dsp.gpu_name));
+                return c;
+            })));
+}
+window.openDisplays = openDisplays;
+
+async function confirmKill(pid, name) {
+    openModal(T('Завершить процесс') + '?',
+        el('p', { text: `${name} (PID ${pid})` }),
+        el('div', { class: 'modal-actions' },
+            el('button', { class: 'btn btn-danger', text: T('Завершить'), onclick: () => doKill(pid) }),
+            el('button', { class: 'btn', text: T('Отмена'), onclick: closeModal })));
+}
+async function doKill(pid) {
+    try {
+        const r = await fetch('api/process/terminate?pid=' + pid, { method: 'POST' });
+        if (r.ok) { closeModal(); tick(); }
+        else openModal(T('Ошибка'), el('div', { class: 'color-danger', text: await r.text() }));
+    } catch (e) {
+        openModal(T('Ошибка'), el('div', { class: 'color-danger', text: String(e) }));
     }
 }
 
-function renderData(data) {
-    if (!data) return;
-    currentData = data;
-    if (data.summary) renderHeader(data);
-    if (data.summary) renderSummary(data.summary);
-    if (data.cpu || data.memory) {
-        document.getElementById('card-cpuram').style.display = 'flex';
-        if (data.cpu) renderCPU(data.cpu);
-        if (data.memory) renderMemory(data.memory);
-    }
-    if (data.network && data.network.interfaces) {
-        window.netHistoryMap = window.netHistoryMap || {};
-        data.network.interfaces.forEach(iface => {
-            let val = (iface.speed_recv_mbps || 0) + (iface.speed_sent_mbps || 0);
-            if (!window.netHistoryMap[iface.name]) {
-                window.netHistoryMap[iface.name] = Array(30).fill(0);
-            }
-            window.netHistoryMap[iface.name].push(val);
-            if (window.netHistoryMap[iface.name].length > 50) {
-                window.netHistoryMap[iface.name].shift();
-            }
-        });
-        if (window.activeNetGraph && window.renderNetGraphModal) {
-            window.renderNetGraphModal();
-        }
-    }
-
-    window.tempHistoryMap = window.tempHistoryMap || {};
-    if (data.cpu && data.cpu.package_temp > 0) {
-        let h = window.tempHistoryMap["cpu"] || Array(20).fill(data.cpu.package_temp);
-        h.push(data.cpu.package_temp);
-        if (h.length > 50) h.shift();
-        window.tempHistoryMap["cpu"] = h;
-    }
-    if (data.gpu && data.gpu.gpus) {
-        data.gpu.gpus.forEach((g) => {
-            if (g.temp_c > 0) {
-                let key = "gpu_" + g.name;
-                let h = window.tempHistoryMap[key] || Array(20).fill(g.temp_c);
-                h.push(g.temp_c);
-                if (h.length > 50) h.shift();
-                window.tempHistoryMap[key] = h;
-            }
-        });
-    }
-    if (data.storage && data.storage.disks) {
-        data.storage.disks.forEach(d => {
-            if (d.temp_c > 0) {
-                let key = "disk_" + d.model;
-                let h = window.tempHistoryMap[key] || Array(20).fill(d.temp_c);
-                h.push(d.temp_c);
-                if (h.length > 50) h.shift();
-                window.tempHistoryMap[key] = h;
-            }
-        });
-    }
-    if (window.activeTempGraph && window.renderTempGraphModal) {
-        window.renderTempGraphModal();
-    }
-
-    window.fanHistoryMap = window.fanHistoryMap || {};
-    if (data.cpu && data.cpu.fan_speed_rpm > 0) {
-        let h = window.fanHistoryMap["cpu"] || Array(20).fill(data.cpu.fan_speed_rpm);
-        h.push(data.cpu.fan_speed_rpm);
-        if (h.length > 50) h.shift();
-        window.fanHistoryMap["cpu"] = h;
-    }
-    if (data.gpu && data.gpu.gpus) {
-        data.gpu.gpus.forEach((g) => {
-            if (g.fan_speed_rpm > 0 || g.fan_speed_pct > 0) {
-                let val = g.fan_speed_rpm > 0 ? g.fan_speed_rpm : g.fan_speed_pct;
-                let key = "gpu_" + g.name;
-                let h = window.fanHistoryMap[key] || Array(20).fill(val);
-                h.push(val);
-                if (h.length > 50) h.shift();
-                window.fanHistoryMap[key] = h;
-            }
-        });
-    }
-    if (window.activeFanGraph && window.renderFanGraphModal) {
-        window.renderFanGraphModal();
-    }
-
-    if (data.gpu) renderGPU(data.gpu);
-    if (data.battery) renderBattery(data.battery);
-    if (data.network) renderNetwork(data.network);
-    if (data.processes) renderProcesses(data.processes);
-    if (data.storage) renderStorage(data.storage);
+// ================================================================== //
+//  Rendering                                                          //
+// ================================================================== //
+function renderHeader(d) {
+    const s = d.summary || {};
+    $('#header-meta').replaceChildren(
+        el('div', {}, el('span', { class: 'os-name', text: s.os || '' }), s.arch ? ` (${s.arch})` : ''),
+        el('div', { text: 'Uptime: ' + (s.uptime || '') }),
+        el('div', { text: T('Обновлено') + ': ' + (d.timestamp || '') }));
 }
 
-function formatGB(gb) {
-    if (gb < 1) return (gb * 1024).toFixed(1) + ' MB';
-    return gb.toFixed(2) + ' GB';
+function renderSummary(s) {
+    const rows = [
+        kv(T('Система'), s.os),
+        s.kernel && kv(T('Ядро'), s.kernel),
+        s.arch && kv(T('Архитектура'), s.arch),
+        s.hostname && kv(T('Хост'), s.hostname),
+        s.uptime && kv(T('Uptime'), s.uptime),
+        s.boot_time && kv(T('Запуск'), s.boot_time),
+        s.motherboard && kv(T('Материнская плата'), s.motherboard),
+        s.virtualization && kv(T('Виртуализация'), s.virtualization, 'color-accent'),
+        s.primary_ip && kv('IP', s.primary_ip),
+    ];
+    setCard('summary', rows);
 }
 
-function getProgressColorClass(pct) {
-    if (pct > 90) return 'bg-danger';
-    if (pct > 75) return 'bg-warn';
-    return 'bg-accent';
-}
+function renderCPU(c) {
+    const rows = [kv(T('Модель'), c.model || T('неизвестно'))];
+    if (c.architecture || c.vendor) rows.push(kv(T('Архитектура'), c.architecture || c.vendor));
+    if (c.physical_cores > 0 || c.logical_cores > 0)
+        rows.push(kv(T('Ядра'), `${c.physical_cores || '?'} / ${c.logical_cores || '?'}`));
+    if (c.current_speed_ghz > 0) rows.push(kv(T('Частота'), c.current_speed_ghz.toFixed(2) + ' GHz'));
+    else if (c.max_speed_ghz > 0) rows.push(kv(T('Частота (макс.)'), c.max_speed_ghz.toFixed(2) + ' GHz'));
 
-function renderHeader(data) {
-    const meta = document.getElementById('header-meta');
-    meta.innerHTML = `
-        <div><span class="os-name">${data.summary.os}</span> (${data.summary.arch})</div>
-        <div>Uptime: ${data.summary.uptime}</div>
-        <div>${T('Обновлено')}: ${data.timestamp || new Date().toLocaleTimeString()}</div>
-    `;
-}
-
-function kvPair(key, val, valClass = '') {
-    return `<div class="kv-pair"><span class="kv-key">${key}</span><span class="kv-val ${valClass}">${val}</span></div>`;
-}
-
-function progressBar(pct, labelLeft, labelRight) {
-    const colorClass = getProgressColorClass(pct);
-    return `
-        <div>
-            <div class="kv-pair" style="font-size: 0.8rem;">
-                <span>${labelLeft}</span>
-                <span>${labelRight} (${pct.toFixed(1)}%)</span>
-            </div>
-            <div class="progress-container">
-                <div class="progress-bar ${colorClass}" style="width: ${pct}%"></div>
-            </div>
-        </div>
-    `;
-}
-
-function renderSummary(summary) {
-    const el = document.getElementById('content-summary');
-    document.getElementById('card-summary').style.display = 'flex';
-    let html = kvPair(T('Система'), summary.os);
-    if (summary.kernel) html += kvPair(T('Ядро'), summary.kernel);
-    if (summary.arch) html += kvPair(T('Архитектура'), summary.arch);
-    if (summary.hostname) html += kvPair(T('Хост'), summary.hostname);
-    if (summary.uptime) html += kvPair(T('Uptime'), summary.uptime);
-    if (summary.boot_time) html += kvPair(T('Запуск'), summary.boot_time);
-    if (summary.motherboard) html += kvPair(T('Материнская плата'), summary.motherboard);
-    if (summary.virtualization) html += kvPair(T('Виртуализация'), summary.virtualization, 'color-accent');
-    if (summary.primary_ip) html += kvPair('IP', summary.primary_ip);
-    
-    el.innerHTML = html;
-}
-
-function makeTempSparklineSVG(data) {
-    if (!data || data.length < 2) {
-        return `<svg width="100%" height="28" viewBox="0 0 100 28" preserveAspectRatio="none" style="display:block; background:rgba(0,0,0,0.15); border-radius:4px; margin-top:4px;">
-            <line x1="0" y1="24" x2="100" y2="24" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="2,2"/>
-        </svg>`;
-    }
-    let max = Math.max(...data);
-    let min = Math.min(...data);
-    let range = Math.max(5, max - min);
-    let step = 100 / Math.max(1, data.length - 1);
-    let points = data.map((val, i) => {
-        let x = (i * step).toFixed(1);
-        let y = (26 - ((val - min) / range * 22)).toFixed(1);
-        return `${x},${y}`;
-    }).join(' ');
-    let fillPoints = `0,28 ${points} 100,28`;
-
-    return `<svg width="100%" height="28" viewBox="0 0 100 28" preserveAspectRatio="none" style="display:block; background:rgba(249,115,22,0.08); border:1px solid rgba(249,115,22,0.2); border-radius:4px; margin-top:4px; overflow:hidden;">
-        <polygon fill="rgba(249, 115, 22, 0.2)" points="${fillPoints}"/>
-        <polyline fill="none" stroke="#f97316" stroke-width="1.5" points="${points}"/>
-    </svg>`;
-}
-
-function makeFanSparklineSVG(data) {
-    if (!data || data.length < 2) {
-        return `<svg width="100%" height="28" viewBox="0 0 100 28" preserveAspectRatio="none" style="display:block; background:rgba(0,0,0,0.15); border-radius:4px; margin-top:4px;">
-            <line x1="0" y1="24" x2="100" y2="24" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="2,2"/>
-        </svg>`;
-    }
-    let max = Math.max(...data);
-    let min = Math.min(...data);
-    let range = Math.max(100, max - min);
-    let step = 100 / Math.max(1, data.length - 1);
-    let points = data.map((val, i) => {
-        let x = (i * step).toFixed(1);
-        let y = (26 - ((val - min) / range * 22)).toFixed(1);
-        return `${x},${y}`;
-    }).join(' ');
-    let fillPoints = `0,28 ${points} 100,28`;
-
-    return `<svg width="100%" height="28" viewBox="0 0 100 28" preserveAspectRatio="none" style="display:block; background:rgba(6,182,212,0.08); border:1px solid rgba(6,182,212,0.2); border-radius:4px; margin-top:4px; overflow:hidden;">
-        <polygon fill="rgba(6, 182, 212, 0.2)" points="${fillPoints}"/>
-        <polyline fill="none" stroke="#06b6d4" stroke-width="1.5" points="${points}"/>
-    </svg>`;
-}
-
-function renderCPU(cpu) {
-    const el = document.getElementById('content-cpu');
-    let html = kvPair(T('Модель'), cpu.model);
-    html += kvPair(T('Архитектура'), cpu.architecture || cpu.vendor);
-    if (cpu.current_speed_ghz > 0) html += kvPair(T('Частота'), cpu.current_speed_ghz.toFixed(2) + ' GHz');
-    if (cpu.package_temp > 0) {
-        const color = cpu.package_temp > 80 ? 'color-danger' : (cpu.package_temp > 65 ? 'color-warn' : 'color-ok');
-        let tempSpark = makeTempSparklineSVG(window.tempHistoryMap ? window.tempHistoryMap["cpu"] : null);
-        html += `<div style="cursor:pointer; margin-top:4px; padding:4px; background:rgba(255,255,255,0.02); border-radius:6px; border:1px solid rgba(249,115,22,0.15);" onclick="openTempGraph('cpu', '${T('Процессор (CPU)')}')">`;
-        html += kvPair(T('Температура'), `🔥 ${cpu.package_temp.toFixed(1)} °C <span style="font-size:0.75rem; color:var(--text-secondary);">(График)</span>`, color);
-        html += tempSpark;
-        html += `</div>`;
+    if (c.package_temp > 0) {
+        rows.push(sparkBox('temp:cpu', T('Температура'),
+            `🔥 ${esc(c.package_temp.toFixed(1))} °C`, tempClass(c.package_temp), '#f97316',
+            () => openHistoryChart('temp:cpu', T('Температура CPU'), '°C', '#f97316', false)));
     } else {
-        html += kvPair(T('Температура'), 'N/A <span style="font-size:0.75rem; color:var(--text-secondary);">(нет доступа к датчику)</span>');
+        rows.push(kv(T('Температура'), T('нет доступа к датчику'), 'color-dim'));
     }
-    if (cpu.fan_speed_rpm > 0) {
-        let fanSpark = makeFanSparklineSVG(window.fanHistoryMap ? window.fanHistoryMap["cpu"] : null);
-        html += `<div style="cursor:pointer; margin-top:4px; padding:4px; background:rgba(255,255,255,0.02); border-radius:6px; border:1px solid rgba(6,182,212,0.15);" onclick="openFanGraph('cpu', '${T('Кулер CPU')}', 'RPM')">`;
-        html += kvPair(T('Кулер CPU'), `🌀 ${cpu.fan_speed_rpm} RPM <span style="font-size:0.75rem; color:var(--text-secondary);">(График)</span>`, 'color-accent');
-        html += fanSpark;
-        html += `</div>`;
+    if (c.fan_speed_rpm > 0) {
+        rows.push(sparkBox('fan:cpu', T('Кулер CPU'),
+            `🌀 ${esc(c.fan_speed_rpm)} RPM`, 'color-accent', '#06b6d4',
+            () => openHistoryChart('fan:cpu', T('Кулер CPU'), 'RPM', '#06b6d4', true)));
     } else {
-        html += kvPair(T('Кулер CPU'), `N/A <span style="font-size:0.75rem; color:var(--accent-blue); cursor:pointer;" onclick="openDiagnosticModal()">(Диагностика)</span>`);
+        rows.push(kv(T('Кулер CPU'), T('нет датчика'), 'color-dim'));
     }
-    html += progressBar(cpu.usage_percent, T('Загрузка CPU'), '');
-    el.innerHTML = html;
+    rows.push(progress(c.usage_percent, T('Загрузка CPU')));
+    setCard('cpu', rows);
 }
 
-function renderMemory(mem) {
-    const el = document.getElementById('content-memory');
-    let html = '';
-    if (mem.spec) {
-        html += kvPair(T('Спецификация ОЗУ'), mem.spec, 'color-accent');
-    } else {
-        if (mem.form_factor || mem.type) {
-            let spec = `${mem.form_factor || ''} ${mem.type || ''}`.trim();
-            if (mem.speed_mts > 0) spec += `-${mem.speed_mts}`;
-            html += kvPair(T('Тип ОЗУ'), spec, 'color-accent');
-        }
+function renderMemory(m) {
+    const rows = [];
+    if (m.spec) rows.push(kv(T('Спецификация ОЗУ'), m.spec, 'color-accent'));
+    else if (m.type || m.form_factor) {
+        let spec = `${m.form_factor || ''} ${m.type || ''}`.trim();
+        if (m.speed_mts > 0) spec += `-${m.speed_mts}`;
+        rows.push(kv(T('Тип ОЗУ'), spec, 'color-accent'));
     }
-    html += progressBar(mem.usage_percent, T('Загрузка ОЗУ'), `${formatGB(mem.used_gb)} / ${formatGB(mem.total_gb)}`);
-    if (mem.swap_total_gb > 0) {
-        const swapPct = (mem.swap_used_gb / mem.swap_total_gb) * 100;
-        html += progressBar(swapPct, 'Swap', `${formatGB(mem.swap_used_gb)} / ${formatGB(mem.swap_total_gb)}`);
-    }
-    if (mem.slots && mem.slots.length > 0) {
-        html += `<div style="margin-top: 0.5rem; font-size: 0.8rem;"><strong>${T('Слоты')} (${mem.used_slots || mem.slots.length}/${mem.total_slots || mem.slots.length}):</strong><ul style="padding-left: 1.2rem; margin-top: 0.25rem;">`;
-        mem.slots.forEach(s => {
-            let details = [s.form_factor, s.type, s.speed_mts ? s.speed_mts + ' MT/s' : '', s.model ? `(${s.model})` : ''].filter(Boolean).join(' ');
-            html += `<li>${s.locator || 'Slot'}: ${s.manufacturer || ''} ${s.size_gb} GB ${details}</li>`;
+    rows.push(progress(m.usage_percent, T('Загрузка ОЗУ'), `${fmtGB(m.used_gb)} / ${fmtGB(m.total_gb)}`));
+    if (m.swap_total_gb > 0)
+        rows.push(progress((m.swap_used_gb / m.swap_total_gb) * 100, 'Swap', `${fmtGB(m.swap_used_gb)} / ${fmtGB(m.swap_total_gb)}`));
+    if (m.slots?.length) {
+        const ul = el('ul', { class: 'slot-list' });
+        m.slots.forEach((sl) => {
+            const parts = [sl.form_factor, sl.type, sl.speed_mts ? sl.speed_mts + ' MT/s' : '', sl.model ? `(${sl.model})` : ''].filter(Boolean);
+            ul.append(el('li', { text: `${sl.locator || 'Slot'}: ${sl.manufacturer || ''} ${sl.size_gb} GB ${parts.join(' ')}` }));
         });
-        html += `</ul></div>`;
+        rows.push(el('div', {}, el('strong', { text: `${T('Слоты')} (${m.used_slots || m.slots.length}/${m.total_slots || m.slots.length})` }), ul));
     }
-    el.innerHTML = html;
+    setCard('memory', rows);
 }
 
-function renderGPU(gpu) {
-    if (!gpu || !gpu.gpus || gpu.gpus.length === 0) return;
-    document.getElementById('card-gpu').style.display = 'flex';
-    const el = document.getElementById('content-gpu');
-    let html = '';
-    
-    const physicalGPUs = gpu.gpus.filter(g => !g.is_virtual);
-    const targetGPUs = physicalGPUs.length > 0 ? physicalGPUs : gpu.gpus;
-
-    targetGPUs.forEach(g => {
-        let key = "gpu_" + g.name;
-        html += `<div class="sub-card">`;
-        html += `<div class="sub-card-title">${g.name}</div>`;
-        if (g.vram_mb > 0) html += kvPair('VRAM', (g.vram_mb / 1024).toFixed(2) + ' GB');
-        if (g.temp_c > 0) {
-            const color = g.temp_c > 80 ? 'color-danger' : (g.temp_c > 65 ? 'color-warn' : 'color-ok');
-            let tempSpark = makeTempSparklineSVG(window.tempHistoryMap ? window.tempHistoryMap[key] : null);
-            html += `<div style="cursor:pointer; margin-top:4px; padding:4px; background:rgba(255,255,255,0.02); border-radius:6px; border:1px solid rgba(249,115,22,0.15);" onclick="openTempGraph('${key}', '${g.name}')">`;
-            html += kvPair(T('Температура'), `🔥 ${g.temp_c.toFixed(1)} °C <span style="font-size:0.75rem; color:var(--text-secondary);">(График)</span>`, color);
-            html += tempSpark;
-            html += `</div>`;
+function renderGPU(g) {
+    const gpus = (g.gpus || []).filter((x) => !x.is_virtual);
+    if (!gpus.length && !(g.displays || []).length) return;
+    const rows = [];
+    gpus.forEach((x) => {
+        const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title', text: x.name }));
+        if (x.vram_mb > 0) c.append(kv('VRAM', (x.vram_mb / 1024).toFixed(2) + ' GB'));
+        if (x.driver_version) c.append(kv(T('Драйвер'), x.driver_version));
+        if (x.temp_c > 0) {
+            const key = 'temp:gpu:' + x.name;
+            c.append(sparkBox(key, T('Температура'), `🔥 ${esc(x.temp_c.toFixed(1))} °C`, tempClass(x.temp_c), '#f97316',
+                () => openHistoryChart(key, x.name + ' — ' + T('температура'), '°C', '#f97316', false)));
         }
-        if (g.fan_speed_rpm > 0 || g.fan_speed_pct > 0) {
-            let valStr = g.fan_speed_rpm > 0 ? `🌀 ${g.fan_speed_rpm} RPM` : `🌀 ${g.fan_speed_pct.toFixed(0)}%`;
-            let unit = g.fan_speed_rpm > 0 ? 'RPM' : '%';
-            let fanSpark = makeFanSparklineSVG(window.fanHistoryMap ? window.fanHistoryMap[key] : null);
-            html += `<div style="cursor:pointer; margin-top:4px; padding:4px; background:rgba(255,255,255,0.02); border-radius:6px; border:1px solid rgba(6,182,212,0.15);" onclick="openFanGraph('${key}', '${g.name} ${T('Кулер')}', '${unit}')">`;
-            html += kvPair(T('Кулер GPU'), `${valStr} <span style="font-size:0.75rem; color:var(--text-secondary);">(График)</span>`, 'color-accent');
-            html += fanSpark;
-            html += `</div>`;
-        } else {
-            html += kvPair(T('Кулер GPU'), `N/A <span style="font-size:0.75rem; color:var(--accent-blue); cursor:pointer;" onclick="openDiagnosticModal()">(Диагностика)</span>`);
+        const fan = x.fan_speed_rpm > 0 ? `${x.fan_speed_rpm} RPM` : x.fan_speed_pct > 0 ? `${x.fan_speed_pct.toFixed(0)}%` : '';
+        if (fan) {
+            const key = 'fan:gpu:' + x.name;
+            c.append(sparkBox(key, T('Кулер GPU'), `🌀 ${esc(fan)}`, 'color-accent', '#06b6d4',
+                () => openHistoryChart(key, x.name + ' — ' + T('кулер'), x.fan_speed_rpm > 0 ? 'RPM' : '%', '#06b6d4', true)));
         }
-        if (g.gpu_load_pct > 0) html += progressBar(g.gpu_load_pct, T('Загрузка GPU'), '');
-        html += `</div>`;
+        if (x.gpu_load_pct > 0) c.append(progress(x.gpu_load_pct, T('Загрузка GPU')));
+        if (x.power_watts > 0) c.append(kv(T('Потребление'), x.power_watts.toFixed(1) + ' W'));
+        rows.push(c);
     });
-
-    if (gpu.displays && gpu.displays.length > 0) {
-        html += `<div style="margin-top: 0.5rem;">`;
-        html += `<button class="btn" style="width: 100%; text-align: center; background: rgba(59, 130, 246, 0.15); border-color: var(--accent-blue);" onclick="openDisplaysModal()">${T('Мониторы и Дисплеи')} (${gpu.displays.length})</button>`;
-        html += `</div>`;
-    }
-
-    el.innerHTML = html;
+    if ((g.displays || []).length)
+        rows.push(el('button', { class: 'btn btn-wide', onclick: openDisplays, text: `${T('Мониторы и Дисплеи')} (${g.displays.length})` }));
+    setCard('gpu', rows);
 }
 
-window.openDisplaysModal = function() {
-    if (!currentData || !currentData.gpu || !currentData.gpu.displays) return;
-    const modalTitle = document.getElementById('modal-title');
-    const modalBody = document.getElementById('modal-body');
-    modalTitle.textContent = T('Подключенные Дисплеи и Мониторы');
-    
-    let html = '<div style="display: flex; flex-direction: column; gap: 0.75rem;">';
-    currentData.gpu.displays.forEach(d => {
-        let tag = d.is_virtual ? '<span class="color-warn">[Виртуальный/Софтверный]</span>' : '<span class="color-ok">[Физический]</span>';
-        html += `<div class="sub-card">`;
-        html += `<div class="sub-card-title">${d.name}</div>`;
-        if (d.resolution) {
-            let res = d.resolution;
-            if (d.refresh_rate > 0) res += ` @ ${d.refresh_rate}Hz`;
-            html += kvPair(T('Разрешение'), res);
-        }
-        html += kvPair(T('Тип'), tag);
-        if (d.gpu_name) html += kvPair('GPU', d.gpu_name);
-        html += `</div>`;
-    });
-    html += '</div>';
-    modalBody.innerHTML = html;
-
-    document.getElementById('modal-overlay').style.display = 'block';
-    document.getElementById('modal').style.display = 'flex';
-};
-
-function formatBytes(bytes) {
-    if (!bytes || bytes === 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-}
-
-function makeSparklineSVG(data) {
-    if (!data || data.length < 2) {
-        return `<svg width="100%" height="32" viewBox="0 0 100 32" preserveAspectRatio="none" style="display:block; background:rgba(0,0,0,0.15); border-radius:4px; margin-top:6px;">
-            <line x1="0" y1="28" x2="100" y2="28" stroke="rgba(255,255,255,0.08)" stroke-width="1" stroke-dasharray="2,2"/>
-        </svg>`;
-    }
-    let max = Math.max(...data);
-    if (max === 0) max = 1;
-    let step = 100 / Math.max(1, data.length - 1);
-    let points = data.map((val, i) => {
-        let x = (i * step).toFixed(1);
-        let y = (30 - (val / max * 26)).toFixed(1);
-        return `${x},${y}`;
-    }).join(' ');
-    let fillPoints = `0,32 ${points} 100,32`;
-
-    return `<svg width="100%" height="32" viewBox="0 0 100 32" preserveAspectRatio="none" style="display:block; background:rgba(0,0,0,0.2); border-radius:4px; margin-top:6px; overflow:hidden;">
-        <polygon fill="rgba(59, 130, 246, 0.2)" points="${fillPoints}"/>
-        <polyline fill="none" stroke="var(--accent-blue)" stroke-width="1.5" points="${points}"/>
-    </svg>`;
+function renderBattery(b) {
+    if (!b || !b.present) return;
+    const rows = [kv(T('Статус'), T(b.status))];
+    const cls = b.charge_pct < 20 ? 'bg-danger' : b.charge_pct < 50 ? 'bg-warn' : 'bg-ok';
+    rows.push(el('div', {},
+        el('div', { class: 'kv-pair', style: { fontSize: '0.8rem' } },
+            el('span', { text: T('Заряд') }), el('span', { text: b.charge_pct.toFixed(0) + '%' })),
+        el('div', { class: 'progress-container' }, el('div', { class: 'progress-bar ' + cls, style: { width: b.charge_pct + '%' } }))));
+    if (b.time_remain) rows.push(kv(T('Осталось'), b.time_remain));
+    if (b.health_pct > 0) rows.push(kv(T('Износ'), b.health_pct.toFixed(0) + '%'));
+    if (b.cycle_count > 0) rows.push(kv(T('Циклов'), b.cycle_count));
+    setCard('battery', rows);
 }
 
 function renderNetwork(net) {
-    if (!net || !net.interfaces) return;
-    const el = document.getElementById('content-network');
-    document.getElementById('card-network').style.display = 'flex';
-    let html = '';
-    if (net.dns_servers && net.dns_servers.length > 0) {
-        html += `<div style="width: 100%; margin-bottom: 0.5rem;">${kvPair('DNS', net.dns_servers.join(', '))}</div>`;
-    }
-    html += '<div class="network-grid">';
-    net.interfaces.forEach(iface => {
-        let hist = window.netHistoryMap ? window.netHistoryMap[iface.name] : null;
-        let sparkline = makeSparklineSVG(hist);
-
-        html += `<div class="sub-card" style="cursor:pointer;" onclick="openNetGraph('${iface.name}')">`;
-        html += `<div class="sub-card-title">${iface.name} <span class="color-ok">●</span></div>`;
-        if (iface.ipv4 && iface.ipv4.length > 0) html += kvPair('IPv4', iface.ipv4[0]);
-        if (iface.speed_recv_mbps > 0 || iface.speed_sent_mbps > 0) {
-            html += kvPair(T('Скорость'), `<span class="color-accent">↓ ${(iface.speed_recv_mbps || 0).toFixed(2)} Mbps</span> | <span style="color:var(--accent-purple)">↑ ${(iface.speed_sent_mbps || 0).toFixed(2)} Mbps</span>`);
+    if (!net?.interfaces?.length) return;
+    const rows = [];
+    if (net.dns_servers?.length) rows.push(kv('DNS', net.dns_servers.join(', ')));
+    const grid = el('div', { class: 'network-grid' });
+    net.interfaces.forEach((i) => {
+        const key = 'net:' + i.name;
+        const card = el('div', { class: 'sub-card clickable', onclick: () => openHistoryChart(key, T('Сеть') + ': ' + i.name, 'Mbps', '#3b82f6', true) },
+            el('div', { class: 'sub-card-title' }, el('span', { text: i.name }),
+                el('span', { class: i.status === 'up' ? 'color-ok' : 'color-dim', text: ' ●' })));
+        if (i.ipv4?.length) card.append(kv('IPv4', i.ipv4[0]));
+        if (i.speed_recv_mbps > 0 || i.speed_sent_mbps > 0) {
+            card.append(el('div', { class: 'kv-pair' },
+                el('span', { class: 'kv-key', text: T('Скорость') }),
+                el('span', { class: 'kv-val' },
+                    el('span', { class: 'color-accent', text: `↓ ${(i.speed_recv_mbps || 0).toFixed(2)}` }), ' | ',
+                    el('span', { style: { color: 'var(--accent-purple)' }, text: `↑ ${(i.speed_sent_mbps || 0).toFixed(2)} Mbps` }))));
         } else {
-            html += kvPair(T('Трафик'), `RX: ${formatBytes(iface.bytes_recv)} | TX: ${formatBytes(iface.bytes_sent)}`);
+            card.append(kv(T('Трафик'), `RX ${fmtBytes(i.bytes_recv)} / TX ${fmtBytes(i.bytes_sent)}`));
         }
-        html += sparkline;
-        html += `</div>`;
+        card.insertAdjacentHTML('beforeend', sparkline(history[key], '#3b82f6'));
+        grid.append(card);
     });
-    html += '</div>';
-    el.innerHTML = html;
+    rows.push(grid);
+    setCard('network', rows);
 }
 
-function renderBattery(bat) {
-    if (!bat || !bat.present) return;
-    document.getElementById('card-battery').style.display = 'flex';
-    const el = document.getElementById('content-battery');
-    
-    let html = kvPair(T('Статус'), T(bat.status));
-    
-    let color = bat.charge_pct < 20 ? 'color-danger' : (bat.charge_pct < 50 ? 'color-warn' : 'color-ok');
-    let barColor = bat.charge_pct < 20 ? 'bg-danger' : (bat.charge_pct < 50 ? 'bg-warn' : 'bg-success');
-    
-    html += `
-        <div>
-            <div class="kv-pair" style="font-size: 0.8rem;">
-                <span>${T('Заряд')}</span>
-                <span class="${color}">${bat.charge_pct.toFixed(0)}%</span>
-            </div>
-            <div class="progress-container">
-                <div class="progress-bar ${barColor}" style="width: ${bat.charge_pct}%"></div>
-            </div>
-        </div>
-    `;
-
-    if (bat.time_remain) html += kvPair(T('Осталось'), bat.time_remain);
-    if (bat.health_pct > 0) html += kvPair(T('Состояние (Здоровье)'), bat.health_pct.toFixed(0) + '%');
-    if (bat.cycle_count > 0) html += kvPair(T('Циклов'), bat.cycle_count);
-    
-    el.innerHTML = html;
+// processes: update the table body in place so scroll position survives.
+let showAllProcs = false;
+function renderProcesses(p) {
+    if (!p?.processes) return;
+    $('#card-processes').style.display = 'flex';
+    const body = $('#content-processes');
+    let table = $('#proc-table');
+    if (!table) {
+        body.replaceChildren();
+        const wrap = el('div', { class: 'table-container', style: { maxHeight: '400px', overflowY: 'auto' } });
+        table = el('table', { id: 'proc-table' });
+        table.append(el('thead', {}, el('tr', {},
+            el('th', { text: 'PID' }), el('th', { text: T('Имя') }),
+            el('th', { class: 'text-right', text: 'CPU %' }), el('th', { class: 'text-right', text: 'RAM %' }))));
+        table.append(el('tbody', { id: 'proc-tbody' }));
+        wrap.append(table);
+        const foot = el('div', { class: 'proc-foot' },
+            el('button', { class: 'btn', id: 'proc-toggle', onclick: () => { showAllProcs = !showAllProcs; renderProcesses(state.data.processes); } }),
+            el('div', { id: 'proc-count' }));
+        body.append(wrap, foot);
+    }
+    const list = showAllProcs ? p.processes : p.processes.slice(0, 10);
+    const tb = $('#proc-tbody');
+    tb.replaceChildren(...list.map((pr) =>
+        el('tr', { class: 'hover-row clickable', onclick: () => confirmKill(pr.pid, pr.name) },
+            el('td', { text: pr.pid }),
+            el('td', { text: pr.name.length > 30 ? pr.name.slice(0, 29) + '…' : pr.name }),
+            el('td', { class: 'text-right', text: (pr.cpu_pct ?? 0).toFixed(1) }),
+            el('td', { class: 'text-right', text: (pr.mem_pct ?? 0).toFixed(1) }))));
+    $('#proc-toggle').textContent = showAllProcs ? T('Скрыть') : T('Показать все');
+    $('#proc-count').textContent = `${T('Всего процессов')}: ${p.total_count}`;
 }
 
-function renderStorage(storage) {
-    if (!storage || !storage.disks) return;
-    const el = document.getElementById('content-storage');
-    document.getElementById('card-storage').style.display = 'flex';
-    let html = '<div class="storage-grid">';
-    storage.disks.forEach(d => {
-        html += `<div class="sub-card" style="cursor:pointer;" onclick="openSmart('${d.device_name}')">`;
-        let tag = d.is_ramdisk ? 'RAM Disk' : (d.media_type || 'Disk');
-        html += `<div class="sub-card-title">${d.model} <span style="font-size: 0.75rem; color: var(--text-secondary); float: right;">${tag}</span></div>`;
-        
-        html += kvPair(T('Объём'), d.size_gb.toFixed(1) + ' GB');
-        
-        if (d.read_mbps > 0 || d.write_mbps > 0) {
-            html += kvPair(T('I/O Скорость'), `<span class="color-accent">R: ${(d.read_mbps || 0).toFixed(1)} MB/s</span> | <span style="color:var(--accent-purple)">W: ${(d.write_mbps || 0).toFixed(1)} MB/s</span>`);
-        }
-
-        if (d.health) {
-            let hColor = d.health === 'OK' ? 'color-ok' : (d.health === 'Unknown' ? '' : 'color-danger');
-            html += kvPair('SMART Health', d.health, hColor);
-        }
+function renderStorage(st) {
+    if (!st?.disks) return;
+    const grid = el('div', { class: 'storage-grid' });
+    st.disks.forEach((d) => {
+        const card = el('div', { class: 'sub-card' + (d.device_name ? ' clickable' : ''), onclick: d.device_name ? () => openSmart(d.device_name) : null });
+        card.append(el('div', { class: 'sub-card-title' },
+            el('span', { text: d.model || T('неизвестно') }),
+            el('span', { class: 'tag', text: d.is_ramdisk ? 'RAM' : (d.media_type || '') })));
+        card.append(kv(T('Объём'), (d.size_gb || 0).toFixed(1) + ' GB' + (d.interface ? ' · ' + d.interface : '')));
+        if (d.read_mbps > 0 || d.write_mbps > 0)
+            card.append(kv(T('I/O'), `R ${(d.read_mbps || 0).toFixed(1)} / W ${(d.write_mbps || 0).toFixed(1)} MB/s`));
+        if (d.health)
+            card.append(kv('SMART', d.health, /pass|ok/i.test(d.health) ? 'color-ok' : 'color-danger'));
         if (d.temp_c > 0) {
-            let key = "disk_" + d.model;
-            let tColor = d.temp_c > 55 ? 'color-danger' : (d.temp_c > 45 ? 'color-warn' : 'color-ok');
-            let tempSpark = makeTempSparklineSVG(window.tempHistoryMap ? window.tempHistoryMap[key] : null);
-            html += `<div style="cursor:pointer; margin-top:4px; padding:4px; background:rgba(255,255,255,0.02); border-radius:6px; border:1px solid rgba(249,115,22,0.15);" onclick="event.stopPropagation(); openTempGraph('${key}', '${d.model}')">`;
-            html += kvPair(T('Температура'), `🔥 ${d.temp_c.toFixed(1)} °C <span style="font-size:0.75rem; color:var(--text-secondary);">(График)</span>`, tColor);
-            html += tempSpark;
-            html += `</div>`;
+            const key = 'temp:disk:' + d.model;
+            card.append(sparkBox(key, T('Температура'), `🔥 ${esc(d.temp_c.toFixed(1))} °C`,
+                d.temp_c > 55 ? 'color-danger' : d.temp_c > 45 ? 'color-warn' : 'color-ok', '#f97316',
+                (ev) => { ev.stopPropagation(); openHistoryChart(key, d.model + ' — ' + T('температура'), '°C', '#f97316', false); }));
         }
-
-        if (d.partitions && d.partitions.length > 0) {
-            html += `<div style="margin-top: 0.5rem;">`;
-            d.partitions.forEach(p => {
-                html += progressBar(p.used_pct, p.mount_point, `${p.free_gb.toFixed(1)} GB free`);
-            });
-            html += `</div>`;
-        }
-
-        if (d.smart && d.smart.length > 0) {
-            let warnings = d.smart.filter(ind => ind.is_warning);
-            if (warnings.length > 0) {
-                html += `<div class="alert-box"><strong>Внимание!</strong> ${warnings.length} показателей вышли за пределы:<ul>`;
-                warnings.forEach(w => { html += `<li>${w.name}: ${w.raw_value}</li>`; });
-                html += `</ul></div>`;
-            }
-        }
-
-        html += `</div>`;
-    });
-    html += '</div>';
-    el.innerHTML = html;
-}
-
-function renderProcesses(proc) {
-    if (!proc || !proc.processes) return;
-    const el = document.getElementById('content-processes');
-    document.getElementById('card-processes').style.display = 'flex';
-    let html = `<div class="table-container" style="max-height: 400px; overflow-y: auto;"><table>`;
-    html += `<thead><tr><th>PID</th><th>${T('Имя')}</th><th class="text-right">CPU %</th><th class="text-right">RAM %</th></tr></thead><tbody>`;
-    
-    let procs = proc.processes;
-    if (!showAllProcesses && procs.length > 10) {
-        procs = procs.slice(0, 10);
-    }
-
-    procs.forEach(p => {
-        html += `<tr class="hover-row" style="cursor:pointer;" onclick="confirmKill(${p.pid})">
-            <td>${p.pid}</td>
-            <td>${p.name.length > 20 ? p.name.substring(0, 20) + '...' : p.name}</td>
-            <td class="text-right">${p.cpu_pct.toFixed(1)}</td>
-            <td class="text-right">${p.mem_pct.toFixed(1)}</td>
-        </tr>`;
-    });
-    
-    html += `</tbody></table></div>`;
-    let btnText = showAllProcesses ? T('Скрыть') : T('Показать все');
-    html += `<div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.5rem; font-size: 0.8rem;">
-        <button class="btn" style="cursor: pointer; padding: 0.2rem 0.5rem; border-color: transparent; background: rgba(255,255,255,0.1);" onclick="toggleProcesses()">${btnText}</button>
-        <div>${T('Всего процессов')}: ${proc.total_count}</div>
-    </div>`;
-    el.innerHTML = html;
-}
-
-function openModal(title, contentHTML) {
-    document.getElementById('modal-title').textContent = title;
-    document.getElementById('modal-body').innerHTML = contentHTML;
-    document.getElementById('modal-overlay').style.display = 'block';
-    document.getElementById('modal').style.display = 'flex';
-}
-
-window.closeModal = function() {
-    document.getElementById('modal-overlay').style.display = 'none';
-    document.getElementById('modal').style.display = 'none';
-    window.activeNetGraph = null;
-    window.activeTempGraph = null;
-    window.activeFanGraph = null;
-    if (window.netChartInstance) {
-        window.netChartInstance.destroy();
-        window.netChartInstance = null;
-    }
-    if (window.tempChartInstance) {
-        window.tempChartInstance.destroy();
-        window.tempChartInstance = null;
-    }
-    if (window.fanChartInstance) {
-        window.fanChartInstance.destroy();
-        window.fanChartInstance = null;
-    }
-};
-
-window.confirmKill = async function(pid) {
-    if(!confirm(T("Завершить процесс") + " " + pid + "?")) return;
-    try {
-        const res = await fetch('/api/process/terminate?pid=' + pid, {method: 'POST'});
-        if(res.ok) {
-            closeModal();
-            fetchData();
-        } else {
-            alert(await res.text());
-        }
-    } catch(e) {
-        alert(e);
-    }
-};
-
-window.openSmart = async function(device) {
-    openModal("SMART: " + device, '<div style="text-align:center;">' + T("Загрузка...") + '</div>');
-    try {
-        const res = await fetch('/api/smart?device=' + encodeURIComponent(device));
-        const text = await res.text();
-        document.getElementById('modal-body').innerHTML = '<div class="pre-box">' + text + '</div>';
-    } catch(e) {
-        document.getElementById('modal-body').innerHTML = '<div class="color-danger">' + e + '</div>';
-    }
-};
-
-window.openNetGraph = async function(iface) {
-    if (window.netChartInstance) {
-        window.netChartInstance.destroy();
-        window.netChartInstance = null;
-    }
-    window.activeNetGraph = iface;
-    openModal(T("Активность сети") + ": " + iface, '<div style="padding:20px; text-align:center; color:var(--text-secondary);">' + T("Загрузка...") + '</div>');
-    
-    window.netHistoryMap = window.netHistoryMap || {};
-    if (!window.netHistoryMap[iface]) {
-        window.netHistoryMap[iface] = Array(30).fill(0);
-    }
-
-    try {
-        const res = await fetch('/api/network/history');
-        if (res.ok) {
-            const hist = await res.json();
-            if (hist && hist[iface]) {
-                window.netHistoryMap[iface] = hist[iface];
-            }
-        }
-    } catch(e) {
-        console.warn("API /api/network/history unavailable, using real-time polling data:", e);
-    }
-    
-    window.renderNetGraphModal();
-};
-
-window.renderNetGraphModal = function() {
-    if (!window.activeNetGraph) return;
-    const iface = window.activeNetGraph;
-    window.netHistoryMap = window.netHistoryMap || {};
-    const data = window.netHistoryMap[iface] || [0];
-    const latest = data[data.length - 1] || 0;
-    let max = Math.max(...data);
-    if (max === 0) max = 1;
-
-    const modalBody = document.getElementById('modal-body');
-    let canvas = document.getElementById('net-chart-canvas');
-
-    if (!canvas) {
-        let html = `<div style="display:flex; justify-content:space-between; align-items:center; font-size:0.9rem; margin-bottom:12px;">
-            <div><b>${T("Текущая скорость")}:</b> <span id="net-curr-speed" class="color-accent" style="font-weight:600;">${latest.toFixed(2)} Mbps</span></div>
-            <div><b>${T("Пиковая скорость")}:</b> <span id="net-peak-speed" style="font-weight:600;">${max.toFixed(2)} Mbps</span></div>
-        </div>
-        <div style="position:relative; width:100%; height:250px; background:rgba(0,0,0,0.2); border:1px solid var(--card-border); border-radius:8px; padding:8px; box-sizing:border-box;">
-            <canvas id="net-chart-canvas"></canvas>
-        </div>`;
-        modalBody.innerHTML = html;
-        canvas = document.getElementById('net-chart-canvas');
-    } else {
-        const currEl = document.getElementById('net-curr-speed');
-        const peakEl = document.getElementById('net-peak-speed');
-        if (currEl) currEl.innerText = latest.toFixed(2) + ' Mbps';
-        if (peakEl) peakEl.innerText = max.toFixed(2) + ' Mbps';
-    }
-
-    const labels = data.map((_, i) => {
-        let secs = (data.length - 1 - i) * 2;
-        return secs === 0 ? T("Сейчас") : `-${secs}s`;
-    });
-
-    if (typeof Chart !== 'undefined' && canvas) {
-        if (window.netChartInstance) {
-            window.netChartInstance.data.labels = labels;
-            window.netChartInstance.data.datasets[0].data = data;
-            window.netChartInstance.update('none');
-        } else {
-            const ctx = canvas.getContext('2d');
-            const gradient = ctx.createLinearGradient(0, 0, 0, 200);
-            gradient.addColorStop(0, 'rgba(59, 130, 246, 0.4)');
-            gradient.addColorStop(1, 'rgba(59, 130, 246, 0.0)');
-
-            window.netChartInstance = new Chart(ctx, {
-                type: 'line',
-                data: {
-                    labels: labels,
-                    datasets: [{
-                        label: 'Скорость (Mbps)',
-                        data: data,
-                        borderColor: '#3b82f6',
-                        borderWidth: 2,
-                        backgroundColor: gradient,
-                        fill: true,
-                        tension: 0.4,
-                        pointRadius: 2,
-                        pointHoverRadius: 6,
-                        pointBackgroundColor: '#60a5fa'
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    animation: false,
-                    plugins: {
-                        legend: { display: false },
-                        tooltip: {
-                            callbacks: {
-                                label: function(context) {
-                                    return context.parsed.y.toFixed(2) + ' Mbps';
-                                }
-                            }
-                        }
-                    },
-                    scales: {
-                        x: {
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { color: '#94a3b8', font: { size: 10 } }
-                        },
-                        y: {
-                            beginAtZero: true,
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { 
-                                color: '#94a3b8', 
-                                font: { size: 10 },
-                                callback: function(value) { return value.toFixed(1) + ' Mbps'; }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
-};
-
-window.openDiagnosticModal = function() {
-    document.getElementById('modal-title').innerText = T("Диагностика системы и сенсоров");
-    document.getElementById('modal-body').innerHTML = `<div style="padding:30px; text-align:center; color:var(--warn); font-size:1.05rem;">⌛ ${T("Идёт глубокое сканирование сенсоров, прав и подсистем...")}</div>`;
-    document.getElementById('modal-overlay').style.display = 'block';
-    document.getElementById('modal').style.display = 'flex';
-
-    fetch('/api/diagnostic')
-        .then(r => r.json())
-        .then(data => {
-            let html = `<div style="display:flex; flex-direction:column; gap:12px;">`;
-            html += `<div style="padding:10px 14px; background:rgba(255,255,255,0.03); border:1px solid var(--card-border); border-radius:8px; font-size:0.9rem; display:flex; gap:15px; flex-wrap:wrap; align-items:center;">
-                <div><b>ОС:</b> ${data.os} (${data.kernel})</div>
-                <div><b>Хост:</b> ${data.hostname}</div>
-                <div><b>Права:</b> ${data.is_admin ? '<span class="color-ok" style="font-weight:600;">Администратор / Root (Полный доступ)</span>' : '<span class="color-warn" style="font-weight:600;">Обычный пользователь (Ограниченный доступ)</span>'}</div>
-            </div>`;
-
-            data.reports.forEach(rep => {
-                html += `<div class="diag-card">
-                    <div class="diag-title">${rep.component_name}</div>`;
-                rep.checks.forEach(ch => {
-                    let statusClass = '';
-                    let badge = '<span class="badge" style="background:var(--ok); color:#000; font-weight:700;">OK</span>';
-                    if (ch.status === 'WARN') {
-                        badge = '<span class="badge" style="background:var(--warn); color:#000; font-weight:700;">ВНИМАНИЕ</span>';
-                        statusClass = 'warn';
-                    }
-                    if (ch.status === 'FAIL') {
-                        badge = '<span class="badge" style="background:var(--danger); color:#fff; font-weight:700;">ОШИБКА</span>';
-                        statusClass = 'fail';
-                    }
-
-                    html += `<div class="diag-item ${statusClass}">
-                        <div class="diag-item-header">
-                            <span>${ch.name}</span>
-                            ${badge}
-                        </div>`;
-                    if (ch.value) html += `<div style="font-size:0.85rem; color:var(--text-secondary); margin-top:3px;">${ch.value}</div>`;
-                    if (ch.error_message) html += `<div class="diag-symptom"><b>Симптом:</b> ${ch.error_message}</div>`;
-                    if (ch.root_cause) html += `<div class="diag-cause"><b>Причина:</b> ${ch.root_cause}</div>`;
-                    if (ch.recommendation) html += `<div class="diag-solution"><b>Решение:</b> ${ch.recommendation.replace(/\n/g, '<br>')}</div>`;
-                    html += `</div>`;
-                });
-                html += `</div>`;
-            });
-            html += `</div>`;
-            document.getElementById('modal-body').innerHTML = html;
-        })
-        .catch(err => {
-            document.getElementById('modal-body').innerHTML = `<div style="color:var(--danger); padding:20px;">Не удалось загрузить отчет диагностики: ${err}</div>`;
+        (d.partitions || []).forEach((pt) => {
+            if (pt.mount_point) card.append(progress(pt.used_pct, pt.mount_point, `${(pt.free_gb || 0).toFixed(1)} GB ${T('свободно')}`));
         });
-};
+        const warns = (d.smart || []).filter((s) => s.is_warning);
+        if (warns.length) {
+            const box = el('div', { class: 'alert-box' }, el('b', { text: T('Внимание') + '! ' }));
+            warns.forEach((s) => box.append(el('div', { text: `${s.name}: ${s.raw_value}` })));
+            card.append(box);
+        }
+        grid.append(card);
+    });
+    setCard('storage', grid);
+}
 
-window.openTempGraph = async function(key, title) {
-    if (window.tempChartInstance) {
-        window.tempChartInstance.destroy();
-        window.tempChartInstance = null;
+function render(d) {
+    if (!d) return;
+    if (d.summary) { renderHeader(d); renderSummary(d.summary); }
+    if (d.cpu || d.memory) {
+        $('#card-cpuram').style.display = 'flex';
+        if (d.cpu) renderCPU(d.cpu);
+        if (d.memory) renderMemory(d.memory);
     }
-    window.activeTempGraph = key;
-    window.activeTempTitle = title;
-    openModal(T("График температуры") + ": " + title, '<div style="padding:20px; text-align:center; color:var(--text-secondary);">' + T("Загрузка...") + '</div>');
-    
-    window.tempHistoryMap = window.tempHistoryMap || {};
-    if (!window.tempHistoryMap[key]) {
-        window.tempHistoryMap[key] = [0];
+    if (d.gpu) renderGPU(d.gpu);
+    if (d.battery) renderBattery(d.battery);
+    if (d.network) renderNetwork(d.network);
+    if (d.processes) renderProcesses(d.processes);
+    if (d.storage) renderStorage(d.storage);
+    if (liveChart) renderLiveChart();
+}
+
+// ================================================================== //
+//  Poll loop                                                          //
+// ================================================================== //
+const state = { data: null, intervalMs: 2000, inFlight: false, backoff: 0 };
+
+async function tick() {
+    if (state.inFlight || document.hidden) return;
+    state.inFlight = true;
+    try {
+        const r = await fetch('api/info');
+        if (r.ok) {
+            const d = await r.json();
+            state.data = d;
+            if (d.interval_ms > 0) state.intervalMs = d.interval_ms;
+            recordHistory(d, Date.now());
+            render(d);
+            state.backoff = 0;
+        }
+    } catch (e) {
+        state.backoff = Math.min(state.backoff + 1, 5);
+    } finally {
+        state.inFlight = false;
     }
+}
+
+function loop() {
+    tick().finally(() => setTimeout(loop, state.intervalMs * (1 + state.backoff)));
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+    $('#modal-close').addEventListener('click', closeModal);
+    $('#modal-overlay').addEventListener('click', closeModal);
+    $('#btn-diagnostic').addEventListener('click', openDiagnostic);
 
     try {
-        const res = await fetch('/api/temp/history');
-        if (res.ok) {
-            const hist = await res.json();
-            if (hist && hist[key]) {
-                window.tempHistoryMap[key] = hist[key];
-            }
-        }
-    } catch(e) {
-        console.warn("API /api/temp/history unavailable, using real-time polling data:", e);
-    }
-    
-    window.renderTempGraphModal();
-};
+        const r = await fetch('api/locale');
+        if (r.ok) { DICT = await r.json(); translateStaticDOM(); }
+    } catch (e) { /* offline dictionary is optional */ }
 
-window.renderTempGraphModal = function() {
-    if (!window.activeTempGraph) return;
-    const key = window.activeTempGraph;
-    window.tempHistoryMap = window.tempHistoryMap || {};
-    const data = window.tempHistoryMap[key] || [0];
-    const latest = data[data.length - 1] || 0;
-    let max = Math.max(...data);
-    let min = Math.min(...data);
-
-    const modalBody = document.getElementById('modal-body');
-    let canvas = document.getElementById('temp-chart-canvas');
-
-    if (!canvas) {
-        let html = `<div style="display:flex; justify-content:space-between; align-items:center; font-size:0.9rem; margin-bottom:12px;">
-            <div><b>${T("Текущая темп.")}:</b> <span id="temp-curr-val" style="color:#f97316; font-weight:600;">🔥 ${latest.toFixed(1)} °C</span></div>
-            <div><b>${T("Макс")}:</b> <span id="temp-peak-val" style="font-weight:600; color:var(--danger);">${max.toFixed(1)} °C</span></div>
-            <div><b>${T("Мин")}:</b> <span id="temp-min-val" style="font-weight:600; color:var(--ok);">${min.toFixed(1)} °C</span></div>
-        </div>
-        <div style="position:relative; width:100%; height:250px; background:rgba(0,0,0,0.2); border:1px solid var(--card-border); border-radius:8px; padding:8px; box-sizing:border-box;">
-            <canvas id="temp-chart-canvas"></canvas>
-        </div>`;
-        modalBody.innerHTML = html;
-        canvas = document.getElementById('temp-chart-canvas');
-    } else {
-        const currEl = document.getElementById('temp-curr-val');
-        const peakEl = document.getElementById('temp-peak-val');
-        const minEl = document.getElementById('temp-min-val');
-        if (currEl) currEl.innerText = '🔥 ' + latest.toFixed(1) + ' °C';
-        if (peakEl) peakEl.innerText = max.toFixed(1) + ' °C';
-        if (minEl) minEl.innerText = min.toFixed(1) + ' °C';
+    const injected = $('#injected-data')?.textContent.trim();
+    if (injected) {
+        // static HTML export
+        try { render(JSON.parse(injected)); } catch (e) { console.error(e); }
+        return;
     }
 
-    const labels = data.map((_, i) => {
-        let secs = (data.length - 1 - i) * 2;
-        return secs === 0 ? T("Сейчас") : `-${secs}s`;
-    });
-
-    if (typeof Chart !== 'undefined' && canvas) {
-        if (window.tempChartInstance) {
-            window.tempChartInstance.data.labels = labels;
-            window.tempChartInstance.data.datasets[0].data = data;
-            window.tempChartInstance.update('none');
-        } else {
-            const ctx = canvas.getContext('2d');
-            const gradient = ctx.createLinearGradient(0, 0, 0, 200);
-            gradient.addColorStop(0, 'rgba(249, 115, 22, 0.4)');
-            gradient.addColorStop(1, 'rgba(249, 115, 22, 0.0)');
-
-            window.tempChartInstance = new Chart(ctx, {
-                type: 'line',
-                data: {
-                    labels: labels,
-                    datasets: [{
-                        label: 'Температура (°C)',
-                        data: data,
-                        borderColor: '#f97316',
-                        borderWidth: 2,
-                        backgroundColor: gradient,
-                        fill: true,
-                        tension: 0.4,
-                        pointRadius: 2,
-                        pointHoverRadius: 6,
-                        pointBackgroundColor: '#ef4444'
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    animation: false,
-                    plugins: {
-                        legend: { display: false },
-                        tooltip: {
-                            callbacks: {
-                                label: function(context) {
-                                    return context.parsed.y.toFixed(1) + ' °C';
-                                }
-                            }
-                        }
-                    },
-                    scales: {
-                        x: {
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { color: '#94a3b8', font: { size: 10 } }
-                        },
-                        y: {
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { 
-                                color: '#94a3b8', 
-                                font: { size: 10 },
-                                callback: function(value) { return value.toFixed(0) + ' °C'; }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
-};
-
-window.openFanGraph = async function(key, title, unit) {
-    if (window.fanChartInstance) {
-        window.fanChartInstance.destroy();
-        window.fanChartInstance = null;
-    }
-    window.activeFanGraph = key;
-    window.activeFanTitle = title;
-    window.activeFanUnit = unit || 'RPM';
-    openModal(T("График скорости кулера") + ": " + title, '<div style="padding:20px; text-align:center; color:var(--text-secondary);">' + T("Загрузка...") + '</div>');
-    
-    window.fanHistoryMap = window.fanHistoryMap || {};
-    if (!window.fanHistoryMap[key]) {
-        window.fanHistoryMap[key] = [0];
-    }
-
-    try {
-        const res = await fetch('/api/fan/history');
-        if (res.ok) {
-            const hist = await res.json();
-            if (hist && hist[key]) {
-                window.fanHistoryMap[key] = hist[key];
-            }
-        }
-    } catch(e) {
-        console.warn("API /api/fan/history unavailable, using real-time polling data:", e);
-    }
-    
-    window.renderFanGraphModal();
-};
-
-window.renderFanGraphModal = function() {
-    if (!window.activeFanGraph) return;
-    const key = window.activeFanGraph;
-    const unit = window.activeFanUnit || 'RPM';
-    window.fanHistoryMap = window.fanHistoryMap || {};
-    const data = window.fanHistoryMap[key] || [0];
-    const latest = data[data.length - 1] || 0;
-    let max = Math.max(...data);
-    let min = Math.min(...data);
-
-    const modalBody = document.getElementById('modal-body');
-    let canvas = document.getElementById('fan-chart-canvas');
-
-    if (!canvas) {
-        let html = `<div style="display:flex; justify-content:space-between; align-items:center; font-size:0.9rem; margin-bottom:12px;">
-            <div><b>${T("Текущая скорость")}:</b> <span id="fan-curr-val" style="color:#06b6d4; font-weight:600;">🌀 ${latest.toFixed(0)} ${unit}</span></div>
-            <div><b>${T("Макс")}:</b> <span id="fan-peak-val" style="font-weight:600; color:var(--danger);">${max.toFixed(0)} ${unit}</span></div>
-            <div><b>${T("Мин")}:</b> <span id="fan-min-val" style="font-weight:600; color:var(--ok);">${min.toFixed(0)} ${unit}</span></div>
-        </div>
-        <div style="position:relative; width:100%; height:250px; background:rgba(0,0,0,0.2); border:1px solid var(--card-border); border-radius:8px; padding:8px; box-sizing:border-box;">
-            <canvas id="fan-chart-canvas"></canvas>
-        </div>`;
-        modalBody.innerHTML = html;
-        canvas = document.getElementById('fan-chart-canvas');
-    } else {
-        const currEl = document.getElementById('fan-curr-val');
-        const peakEl = document.getElementById('fan-peak-val');
-        const minEl = document.getElementById('fan-min-val');
-        if (currEl) currEl.innerText = '🌀 ' + latest.toFixed(0) + ' ' + unit;
-        if (peakEl) peakEl.innerText = max.toFixed(0) + ' ' + unit;
-        if (minEl) minEl.innerText = min.toFixed(0) + ' ' + unit;
-    }
-
-    const labels = data.map((_, i) => {
-        let secs = (data.length - 1 - i) * 2;
-        return secs === 0 ? T("Сейчас") : `-${secs}s`;
-    });
-
-    if (typeof Chart !== 'undefined' && canvas) {
-        if (window.fanChartInstance) {
-            window.fanChartInstance.data.labels = labels;
-            window.fanChartInstance.data.datasets[0].data = data;
-            window.fanChartInstance.update('none');
-        } else {
-            const ctx = canvas.getContext('2d');
-            const gradient = ctx.createLinearGradient(0, 0, 0, 200);
-            gradient.addColorStop(0, 'rgba(6, 182, 212, 0.4)');
-            gradient.addColorStop(1, 'rgba(6, 182, 212, 0.0)');
-
-            window.fanChartInstance = new Chart(ctx, {
-                type: 'line',
-                data: {
-                    labels: labels,
-                    datasets: [{
-                        label: 'Скорость кулера (' + unit + ')',
-                        data: data,
-                        borderColor: '#06b6d4',
-                        borderWidth: 2,
-                        backgroundColor: gradient,
-                        fill: true,
-                        tension: 0.4,
-                        pointRadius: 2,
-                        pointHoverRadius: 6,
-                        pointBackgroundColor: '#00f2fe'
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    animation: false,
-                    plugins: {
-                        legend: { display: false },
-                        tooltip: {
-                            callbacks: {
-                                label: function(context) {
-                                    return context.parsed.y.toFixed(0) + ' ' + unit;
-                                }
-                            }
-                        }
-                    },
-                    scales: {
-                        x: {
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { color: '#94a3b8', font: { size: 10 } }
-                        },
-                        y: {
-                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-                            ticks: { 
-                                color: '#94a3b8', 
-                                font: { size: 10 },
-                                callback: function(value) { return value.toFixed(0) + ' ' + unit; }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
-};
+    $('#live-badge').style.display = 'inline-block';
+    $('#export-buttons').style.display = 'flex';
+    loop();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+});

@@ -1,9 +1,18 @@
+# Build output
+/dist/
+/Releases/
+/bin/
+sysinfogo
 sysinfogo.exe
-sysinfogo_linux_amd64
-sysinfogo_darwin_arm64
+sysinfogo_*
 *.exe
+
+# Runtime / local
 *.log
+sysinfogo_config.json
+sysinfogo_locale.json
+
+# Editor / agent scratch
 .agents/
-
-
-Releases/
+.idea/
+.vscode/

@@ -24,12 +24,11 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	}
 	c0 := cpuInfos[0]
 
-	physical, err := cpu.CountsWithContext(ctx, false)
-	if err != nil {
-		physical = runtime.NumCPU() / 2
-	}
+	// Physical core count: 0 (unknown) if the OS query fails — never guessed
+	// from the logical count, which is wrong for non-SMT parts.
+	physical, _ := cpu.CountsWithContext(ctx, false)
 	logical, err := cpu.CountsWithContext(ctx, true)
-	if err != nil {
+	if err != nil || logical == 0 {
 		logical = runtime.NumCPU()
 	}
 
@@ -48,33 +47,28 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		Architecture:    runtime.GOARCH,
 		PhysicalCores:   physical,
 		LogicalCores:    logical,
-		CurrentSpeedGHz: c0.Mhz / 1000.0,
 		UsagePercent:    usageTotal,
 		UsagePerCore:    usagePerCore,
-		CacheL1DataKB:   0,
 		CacheL2KB:       int(c0.CacheSize),
-		CacheL3KB:       0,
 		InstructionSets: ParseFlags(c0.Flags),
 	}
 
+	// gopsutil surfaces Win32_Processor.MaxClockSpeed as Mhz on Windows: that is
+	// the rated maximum, not the live clock. Base and real-time current clock
+	// are not available without perf counters, so they stay unknown.
 	if c0.Mhz > 0 {
-		info.BaseSpeedGHz = c0.Mhz / 1000.0
+		info.MaxSpeedGHz = c0.Mhz / 1000.0
 	}
-	info.MaxSpeedGHz = info.BaseSpeedGHz
 
-	rawProc := wmi.QueryList(ctx, "path", "Win32_Processor", "get", "L2CacheSize,L3CacheSize,MaxClockSpeed")
-	if rawProc != "" {
-		recs := wmi.ParseList(rawProc)
-		if len(recs) > 0 {
-			if l2, err := strconv.Atoi(recs[0]["L2CacheSize"]); err == nil && l2 > 0 {
-				info.CacheL2KB = l2
-			}
-			if l3, err := strconv.Atoi(recs[0]["L3CacheSize"]); err == nil && l3 > 0 {
-				info.CacheL3KB = l3
-			}
-			if maxMhz, err := strconv.Atoi(recs[0]["MaxClockSpeed"]); err == nil && maxMhz > 0 {
-				info.MaxSpeedGHz = float64(maxMhz) / 1000.0
-			}
+	if recs := wmi.QueryRecords(ctx, "Win32_Processor", "L2CacheSize,L3CacheSize,MaxClockSpeed", ""); len(recs) > 0 {
+		if l2, err := strconv.Atoi(recs[0]["L2CacheSize"]); err == nil && l2 > 0 {
+			info.CacheL2KB = l2
+		}
+		if l3, err := strconv.Atoi(recs[0]["L3CacheSize"]); err == nil && l3 > 0 {
+			info.CacheL3KB = l3
+		}
+		if maxMhz, err := strconv.Atoi(recs[0]["MaxClockSpeed"]); err == nil && maxMhz > 0 {
+			info.MaxSpeedGHz = float64(maxMhz) / 1000.0
 		}
 	}
 
@@ -84,64 +78,55 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	return info, warns, nil
 }
 
+// hwMonitorSensors returns the Sensor rows exposed by OpenHardwareMonitor or
+// LibreHardwareMonitor over WMI, whichever is running (empty if neither is).
+func hwMonitorSensors(ctx context.Context) []map[string]string {
+	for _, ns := range []string{`root\OpenHardwareMonitor`, `root\LibreHardwareMonitor`} {
+		if recs := wmi.QueryRecords(ctx, "Sensor", "Name,Value,SensorType", ns); len(recs) > 0 {
+			return recs
+		}
+	}
+	return nil
+}
+
 func collectFanWindows(ctx context.Context, info *Info) {
-	for _, ns := range []string{"root\\OpenHardwareMonitor", "root\\LibreHardwareMonitor"} {
-		raw := wmi.QueryList(ctx, "path", ns+":Sensor", "get", "Name,Value,SensorType")
-		if raw != "" {
-			records := wmi.ParseList(raw)
-			for _, rec := range records {
-				if rec["SensorType"] == "Fan" {
-					if val, err := strconv.ParseFloat(rec["Value"], 64); err == nil && val > 0 {
-						info.FanSpeedRPM = int(val)
-						return
-					}
-				}
+	for _, rec := range hwMonitorSensors(ctx) {
+		if rec["SensorType"] == "Fan" {
+			if val, err := strconv.ParseFloat(rec["Value"], 64); err == nil && val > 0 {
+				info.FanSpeedRPM = int(val)
+				return
 			}
 		}
 	}
-	rawFan := wmi.QueryList(ctx, "path", "Win32_Fan", "get", "DesiredSpeed")
-	if rawFan != "" {
-		records := wmi.ParseList(rawFan)
-		for _, rec := range records {
-			if spd, err := strconv.Atoi(rec["DesiredSpeed"]); err == nil && spd > 0 {
-				info.FanSpeedRPM = spd
-				return
-			}
+	for _, rec := range wmi.QueryRecords(ctx, "Win32_Fan", "DesiredSpeed", "") {
+		if spd, err := strconv.Atoi(rec["DesiredSpeed"]); err == nil && spd > 0 {
+			info.FanSpeedRPM = spd
+			return
 		}
 	}
 }
 
 func collectTempWindows(ctx context.Context, info *Info) {
-	// 1. Try OpenHardwareMonitor / LibreHardwareMonitor WMI if running
-	for _, ns := range []string{"root\\OpenHardwareMonitor", "root\\LibreHardwareMonitor"} {
-		raw := wmi.QueryList(ctx, "path", ns+":Sensor", "get", "Name,Value,SensorType")
-		if raw != "" {
-			records := wmi.ParseList(raw)
-			for _, rec := range records {
-				if rec["SensorType"] == "Temperature" && (strings.Contains(strings.ToLower(rec["Name"]), "cpu package") || strings.Contains(strings.ToLower(rec["Name"]), "cpu core")) {
-					if val, err := strconv.ParseFloat(rec["Value"], 64); err == nil && val > 0 && val < 150 {
-						info.PackageTemp = val
-						return
-					}
-				}
+	// 1. OpenHardwareMonitor / LibreHardwareMonitor, if running.
+	for _, rec := range hwMonitorSensors(ctx) {
+		name := strings.ToLower(rec["Name"])
+		if rec["SensorType"] == "Temperature" && (strings.Contains(name, "cpu package") || strings.Contains(name, "cpu core")) {
+			if val, err := strconv.ParseFloat(rec["Value"], 64); err == nil && val > 0 && val < 150 {
+				info.PackageTemp = val
+				return
 			}
 		}
 	}
 
-	// 2. Try MSAcpi_ThermalZoneTemperature
-	raw := wmi.QueryList(ctx, "path", "MSAcpi_ThermalZoneTemperature", "get", "CurrentTemperature")
-	if raw != "" {
-		records := wmi.ParseList(raw)
-		for _, rec := range records {
-			if tempStr, ok := rec["CurrentTemperature"]; ok && tempStr != "" {
-				if tempK10, err := strconv.Atoi(tempStr); err == nil && tempK10 > 0 {
-					celsius := (float64(tempK10) / 10.0) - 273.15
-					if celsius > 0 && celsius < 150 {
-						info.PackageTemp = celsius
-						return
-					}
-				}
-			}
+	// 2. MSAcpi_ThermalZoneTemperature (lives in root\WMI, tenths of a kelvin).
+	for _, rec := range wmi.QueryRecords(ctx, "MSAcpi_ThermalZoneTemperature", "CurrentTemperature", `root\WMI`) {
+		tempK10, err := strconv.Atoi(rec["CurrentTemperature"])
+		if err != nil || tempK10 <= 0 {
+			continue
+		}
+		if celsius := float64(tempK10)/10.0 - 273.15; celsius > 0 && celsius < 150 {
+			info.PackageTemp = celsius
+			return
 		}
 	}
 }

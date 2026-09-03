@@ -1,19 +1,30 @@
- = @(
-    @("windows", "amd64", "sysinfogo_windows_amd64.exe"),
-    @("windows", "386", "sysinfogo_windows_386.exe"),
-    @("linux", "amd64", "sysinfogo_linux_amd64"),
-    @("linux", "arm64", "sysinfogo_linux_arm64"),
-    @("linux", "386", "sysinfogo_linux_386"),
-    @("darwin", "amd64", "sysinfogo_darwin_amd64"),
-    @("darwin", "arm64", "sysinfogo_darwin_arm64")
+# Cross-compiles SysInfoGo for every supported target into .\dist\
+# Usage:  pwsh ./build_all.ps1   (or  powershell -File build_all.ps1)
+
+$ErrorActionPreference = "Stop"
+
+$version = (git describe --tags --always 2>$null)
+if (-not $version) { $version = "dev" }
+$ldflags = "-s -w -X main.version=$version"
+
+$targets = @(
+    @{ os = "windows"; arch = "amd64"; out = "sysinfogo_windows_amd64.exe" },
+    @{ os = "windows"; arch = "arm64"; out = "sysinfogo_windows_arm64.exe" },
+    @{ os = "linux";   arch = "amd64"; out = "sysinfogo_linux_amd64" },
+    @{ os = "linux";   arch = "arm64"; out = "sysinfogo_linux_arm64" },
+    @{ os = "darwin";  arch = "amd64"; out = "sysinfogo_darwin_amd64" },
+    @{ os = "darwin";  arch = "arm64"; out = "sysinfogo_darwin_arm64" }
 )
 
-foreach ( in ) {
-     = [0]
-     = [1]
-     = [2]
-    Write-Host "Building for /..."
-     = 
-     = 
-    go build -ldflags="-s -w" -o "bin/" ./cmd/sysinfogo
+New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+foreach ($t in $targets) {
+    Write-Host "Building $($t.os)/$($t.arch) -> dist/$($t.out)"
+    $env:GOOS = $t.os
+    $env:GOARCH = $t.arch
+    $env:CGO_ENABLED = "0"
+    go build -trimpath -ldflags $ldflags -o "dist/$($t.out)" ./cmd/sysinfogo
 }
+
+Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
+Write-Host "`nDone. Artifacts in .\dist\  (version: $version)"

@@ -1,9 +1,10 @@
 module github.com/user/sysinfogo
 
-go 1.26.4
+go 1.25.0
 
 require (
 	github.com/gdamore/tcell/v2 v2.8.1
+	github.com/go-ole/go-ole v1.2.6
 	github.com/rivo/tview v0.42.0
 	github.com/shirou/gopsutil/v4 v4.26.6
 	golang.org/x/sys v0.47.0
@@ -13,7 +14,6 @@ require (
 require (
 	github.com/ebitengine/purego v0.10.0 // indirect
 	github.com/gdamore/encoding v1.0.1 // indirect
-	github.com/go-ole/go-ole v1.2.6 // indirect
 	github.com/lucasb-eyer/go-colorful v1.3.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect
 	github.com/mattn/go-runewidth v0.0.16 // indirect

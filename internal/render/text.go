@@ -96,7 +96,7 @@ func (f *TextFormatter) formatSummary(b *strings.Builder, section any) {
 
 	b.WriteString(f.sectionTitle("СВОДКА"))
 
-	b.WriteString(fmt.Sprintf("  %s %s", 	f.label("Система:"), info.OS))
+	b.WriteString(fmt.Sprintf("  %s %s", f.label("Система:"), info.OS))
 	if info.Kernel != "" {
 		b.WriteString(fmt.Sprintf("  |  %s %s", f.label("Ядро:"), info.Kernel))
 	}
@@ -181,9 +181,15 @@ func (f *TextFormatter) formatCPU(b *strings.Builder, section any) {
 	}
 
 	b.WriteString(f.sectionTitle("ПРОЦЕССОР"))
-	b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Модель:"), info.Model))
-	b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Производитель:"), info.Vendor))
-	b.WriteString(fmt.Sprintf("  %-20s %d %s / %d %s\n", f.label("Ядра:"), info.PhysicalCores, locale.T("физических"), info.LogicalCores, locale.T("логических")))
+	b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Модель:"), orUnknown(info.Model)))
+	if info.Vendor != "" {
+		b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Производитель:"), info.Vendor))
+	}
+	physStr := locale.T("неизвестно")
+	if info.PhysicalCores > 0 {
+		physStr = fmt.Sprintf("%d", info.PhysicalCores)
+	}
+	b.WriteString(fmt.Sprintf("  %-20s %s %s / %d %s\n", f.label("Ядра:"), physStr, locale.T("физических"), info.LogicalCores, locale.T("логических")))
 	if info.BaseSpeedGHz > 0 {
 		b.WriteString(fmt.Sprintf("  %-20s %.2f GHz\n", f.label("Базовая частота:"), info.BaseSpeedGHz))
 	}
@@ -261,7 +267,6 @@ func (f *TextFormatter) formatMemory(b *strings.Builder, section any) {
 	if info.Model != "" && !strings.Contains(info.Spec, info.Model) {
 		b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Модель/PartNo:"), info.Model))
 	}
-	b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Тайминги:"), info.Timings))
 	if info.TotalSlots > 0 {
 		b.WriteString(fmt.Sprintf("  %-20s %d %s, %d %s\n", f.label("Слоты:"), info.TotalSlots, locale.T("всего"), info.UsedSlots, locale.T("занято")))
 	}
@@ -314,7 +319,7 @@ func (f *TextFormatter) formatStorage(b *strings.Builder, section any) {
 		if d.MediaType != "" {
 			mediaTag = " — " + d.MediaType
 		}
-		hdr := fmt.Sprintf("%s | %.1f GB%s", d.Model, d.SizeGB, mediaTag)
+		hdr := fmt.Sprintf("%s | %.1f GB%s", orUnknown(d.Model), d.SizeGB, mediaTag)
 		if d.Interface != "" {
 			hdr += fmt.Sprintf(" | %s", d.Interface)
 		}
@@ -333,13 +338,23 @@ func (f *TextFormatter) formatStorage(b *strings.Builder, section any) {
 			b.WriteString("\n")
 		}
 
-		healthStr := locale.T(d.Health)
-		if d.Health != "OK" {
-			healthStr = output.ColorRed + healthStr + output.ColorReset
+		var smartPart string
+		if d.Health == "" {
+			smartPart = "SMART: " + output.ColorDim + locale.T("неизвестно") + output.ColorReset
 		} else {
-			healthStr = output.ColorGreen + healthStr + output.ColorReset
+			healthStr := locale.T(d.Health)
+			up := strings.ToUpper(d.Health)
+			if strings.Contains(up, "PASS") || up == "OK" {
+				healthStr = output.ColorGreen + healthStr + output.ColorReset
+			} else {
+				healthStr = output.ColorRed + healthStr + output.ColorReset
+			}
+			smartPart = "SMART: " + healthStr
+			if d.HealthPct > 0 {
+				smartPart += fmt.Sprintf(" (%d%%)", int(d.HealthPct))
+			}
 		}
-		hparts := []string{fmt.Sprintf("SMART: %s (%d%%)", healthStr, int(d.HealthPct))}
+		hparts := []string{smartPart}
 		if d.TempC > 0 {
 			hparts = append(hparts, output.TempColor(d.TempC, fmt.Sprintf("%.0f°C", d.TempC)))
 		}
@@ -347,7 +362,7 @@ func (f *TextFormatter) formatStorage(b *strings.Builder, section any) {
 			hparts = append(hparts, fmt.Sprintf("%d %s", d.PowerOnHrs, locale.T("ч.")))
 		}
 		if d.WearoutPct > 0 {
-			hparts = append(hparts, fmt.Sprintf("%s: %.0f%%", locale.T("износ:"), d.WearoutPct))
+			hparts = append(hparts, fmt.Sprintf("%s: %.0f%%", locale.T("Износ"), d.WearoutPct))
 		}
 		b.WriteString(fmt.Sprintf("    %s\n", strings.Join(hparts, " | ")))
 
@@ -420,12 +435,27 @@ func (f *TextFormatter) formatGPU(b *strings.Builder, section any) {
 		return
 	}
 
+	hasPhysical := false
+	for _, g := range info.GPUs {
+		if !g.IsVirtual {
+			hasPhysical = true
+			break
+		}
+	}
+	if !hasPhysical && len(info.Displays) == 0 {
+		return
+	}
+
 	b.WriteString(f.sectionTitle("ВИДЕОКАРТЫ (GPU)"))
 	for _, g := range info.GPUs {
 		if g.IsVirtual {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("  %-20s %s (%s)\n", f.label("Модель:"), g.Name, g.Vendor))
+		name := orUnknown(g.Name)
+		if g.Vendor != "" {
+			name = fmt.Sprintf("%s (%s)", g.Name, g.Vendor)
+		}
+		b.WriteString(fmt.Sprintf("  %-20s %s\n", f.label("Модель:"), name))
 		if g.VRAMMB > 0 {
 			b.WriteString(fmt.Sprintf("  %-20s %d MB\n", f.label("Видеопамять:"), g.VRAMMB))
 		}
@@ -507,7 +537,7 @@ func (f *TextFormatter) formatNetwork(b *strings.Builder, section any) {
 		}
 		if iface.BytesRecv > 0 || iface.BytesSent > 0 {
 			b.WriteString(fmt.Sprintf("    RX: %s / TX: %s\n",
-				formatBytes(iface.BytesRecv), formatBytes(iface.BytesSent)))
+				output.FormatBytes(iface.BytesRecv), output.FormatBytes(iface.BytesSent)))
 		}
 	}
 	if len(info.DNSServers) > 0 {
@@ -556,14 +586,14 @@ func (f *TextFormatter) formatProcesses(b *strings.Builder, section any) {
 
 	if len(info.Processes) > 0 {
 		b.WriteString(fmt.Sprintf("  %s:\n", f.label("Процессы")))
-		
+
 		limit := 10
 		if f.AllProcesses || len(info.Processes) < limit {
 			limit = len(info.Processes)
 		}
 		for i := 0; i < limit; i++ {
 			p := info.Processes[i]
-			b.WriteString(fmt.Sprintf("    %-6d %-20s %-8.1f %-8.1f %s\n", p.PID, truncate(p.Name, 20), p.CPU, p.Memory, p.User))
+			b.WriteString(fmt.Sprintf("    %-6d %-20s %-8.1f %-8.1f %s\n", p.PID, output.Truncate(p.Name, 20), p.CPU, p.Memory, p.User))
 		}
 	}
 }
@@ -602,25 +632,13 @@ func (f *TextFormatter) formatBattery(b *strings.Builder, section any) {
 	}
 }
 
-func formatBytes(bytes uint64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
+// orUnknown renders an explicit "неизвестно" for values the OS did not provide,
+// instead of leaving a blank field.
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return locale.T("неизвестно")
 	}
-	div, exp := uint64(unit), 0
-	for n := bytes / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
-}
-
-
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-1] + "..."
+	return s
 }
 
 func (f *TextFormatter) FormatDiagnostic(diag *diagnostic.DiagnosticResult) string {

@@ -3,21 +3,24 @@ package web
 import (
 	"context"
 	"embed"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
-	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/user/sysinfogo/internal/cpu"
+	"github.com/user/sysinfogo/internal/collect"
 	"github.com/user/sysinfogo/internal/diagnostic"
-	"github.com/user/sysinfogo/internal/gpu"
 	"github.com/user/sysinfogo/internal/locale"
+	"github.com/user/sysinfogo/internal/metrics"
 	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
 	"github.com/user/sysinfogo/internal/processes"
@@ -29,69 +32,51 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
+// safeDeviceRegex allows a bare block-device name (sda, nvme0n1, pd0, disk0),
+// optionally prefixed with "/dev/". No embedded slashes, so path traversal into
+// the smartctl argument is impossible.
+var safeDeviceRegex = regexp.MustCompile(`^(/dev/)?[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
 type Server struct {
 	host      string
 	port      string
+	isAdmin   bool
+	interval  time.Duration
 	collect   func(ctx context.Context) (map[string]any, []output.Warning)
 	dataMutex sync.RWMutex
 	lastData  map[string]any
+	rates     *metrics.Tracker
 
-	bgNetHistory bool
-	netHistory   map[string][]float64
-	tempHistory  map[string][]float64
-	fanHistory   map[string][]float64
-
-	lastState *serverState
+	diagMu   sync.Mutex
+	lastDiag time.Time
 }
 
-type serverState struct {
-	Timestamp time.Time
-	NetSent   map[string]uint64
-	NetRecv   map[string]uint64
-	DiskRead  map[string]uint64
-	DiskWrite map[string]uint64
-}
-
-func NewServer(host string, port string, bgNetHistory bool, collect func(ctx context.Context) (map[string]any, []output.Warning)) *Server {
+func NewServer(host, port string, isAdmin bool, collect func(ctx context.Context) (map[string]any, []output.Warning)) *Server {
 	return &Server{
-		host:         host,
-		port:         port,
-		collect:      collect,
-		bgNetHistory: bgNetHistory,
-		netHistory:   make(map[string][]float64),
-		tempHistory:  make(map[string][]float64),
-		fanHistory:   make(map[string][]float64),
-		lastState: &serverState{
-			NetSent:   make(map[string]uint64),
-			NetRecv:   make(map[string]uint64),
-			DiskRead:  make(map[string]uint64),
-			DiskWrite: make(map[string]uint64),
-		},
+		host:    host,
+		port:    port,
+		isAdmin: isAdmin,
+		collect: collect,
+		rates:   metrics.NewTracker(),
 	}
 }
 
 func (s *Server) Start(ctx context.Context, interval time.Duration) error {
-	// Start collector loop
+	s.interval = interval
 	go s.collectorLoop(ctx, interval)
 
-	// Setup HTTP Handlers
 	mux := http.NewServeMux()
 
-	// Serve static files
 	staticContent, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return err
 	}
 	mux.Handle("/", http.FileServer(http.FS(staticContent)))
 
-	// API endpoints
 	mux.HandleFunc("/api/info", s.handleAPI)
 	mux.HandleFunc("/api/locale", s.handleLocale)
 	mux.HandleFunc("/api/process/terminate", s.handleProcessKill)
 	mux.HandleFunc("/api/smart", s.handleSmart)
-	mux.HandleFunc("/api/network/history", s.handleNetworkHistory)
-	mux.HandleFunc("/api/temp/history", s.handleTempHistory)
-	mux.HandleFunc("/api/fan/history", s.handleFanHistory)
 	mux.HandleFunc("/api/export/txt", s.handleExportTXT)
 	mux.HandleFunc("/api/export/csv", s.handleExportCSV)
 	mux.HandleFunc("/api/export/html", s.handleExportHTML)
@@ -102,9 +87,14 @@ func (s *Server) Start(ctx context.Context, interval time.Duration) error {
 		bindAddr = ":" + s.port
 	}
 
+	// HTTP server timeouts guard against Slowloris and goroutine leaks.
 	server := &http.Server{
-		Addr:    bindAddr,
-		Handler: mux,
+		Addr:           bindAddr,
+		Handler:        securityHeaders(mux),
+		ReadTimeout:    10 * time.Second,
+		WriteTimeout:   30 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 1 << 20, // 1 MB
 	}
 
 	go func() {
@@ -121,6 +111,11 @@ func (s *Server) Start(ctx context.Context, interval time.Duration) error {
 	fmt.Printf("Web Dashboard is running at http://%s:%s\n", displayHost, s.port)
 	if s.host == "127.0.0.1" {
 		fmt.Println("(Режим: Чисто локальный доступ / Localhost only)")
+	}
+	// Fix 2: Warn about network exposure when binding to all interfaces.
+	if s.host == "0.0.0.0" || s.host == "" {
+		fmt.Println("⚠️  Внимание: Web Dashboard доступен из сети.")
+		fmt.Println("   Завершение процессов ограничено только локальным доступом.")
 	}
 	fmt.Println("Press Ctrl+C to stop.")
 
@@ -152,117 +147,35 @@ func (s *Server) updateData(ctx context.Context) {
 	defer cancel()
 
 	data, warnings := s.collect(ctxTimeout)
-
 	now := time.Now()
-	if s.lastState.Timestamp.IsZero() {
-		s.lastState.Timestamp = now
-	} else {
-		elapsed := now.Sub(s.lastState.Timestamp).Seconds()
-		if elapsed > 0 {
-			if netInfo, ok := data["network"].(*network.Info); ok {
-				for i, iface := range netInfo.Interfaces {
-					if prev, ok := s.lastState.NetRecv[iface.Name]; ok && iface.BytesRecv >= prev {
-						netInfo.Interfaces[i].SpeedRecvMbps = float64(iface.BytesRecv-prev) * 8 / (1024 * 1024) / elapsed
-					}
-					if prev, ok := s.lastState.NetSent[iface.Name]; ok && iface.BytesSent >= prev {
-						netInfo.Interfaces[i].SpeedSentMbps = float64(iface.BytesSent-prev) * 8 / (1024 * 1024) / elapsed
-					}
-					s.lastState.NetRecv[iface.Name] = iface.BytesRecv
-					s.lastState.NetSent[iface.Name] = iface.BytesSent
 
-					if s.bgNetHistory {
-						val := netInfo.Interfaces[i].SpeedRecvMbps + netInfo.Interfaces[i].SpeedSentMbps
-						hist := s.netHistory[iface.Name]
-						hist = append(hist, val)
-						if len(hist) > 50 {
-							hist = hist[1:]
-						}
-						s.netHistory[iface.Name] = hist
-					}
-				}
-			}
-			if storageInfo, ok := data["storage"].(*storage.Info); ok {
-				for i, disk := range storageInfo.Disks {
-					id := fmt.Sprintf("%d_%s", disk.DiskNumber, disk.Model)
-					if prev, ok := s.lastState.DiskRead[id]; ok && disk.ReadBytes >= prev {
-						storageInfo.Disks[i].ReadMBps = float64(disk.ReadBytes-prev) / (1024 * 1024) / elapsed
-					}
-					if prev, ok := s.lastState.DiskWrite[id]; ok && disk.WriteBytes >= prev {
-						storageInfo.Disks[i].WriteMBps = float64(disk.WriteBytes-prev) / (1024 * 1024) / elapsed
-					}
-					s.lastState.DiskRead[id] = disk.ReadBytes
-					s.lastState.DiskWrite[id] = disk.WriteBytes
-				}
-			}
-		}
-		s.lastState.Timestamp = now
+	if netInfo, ok := data["network"].(*network.Info); ok {
+		metrics.ApplyNetwork(s.rates, netInfo, now)
 	}
-
-	if s.bgNetHistory {
-		if cInfo, ok := data["cpu"].(*cpu.Info); ok {
-			if cInfo.PackageTemp > 0 {
-				h := s.tempHistory["cpu"]
-				h = append(h, cInfo.PackageTemp)
-				if len(h) > 50 {
-					h = h[1:]
-				}
-				s.tempHistory["cpu"] = h
-			}
-			if cInfo.FanSpeedRPM > 0 {
-				h := s.fanHistory["cpu"]
-				h = append(h, float64(cInfo.FanSpeedRPM))
-				if len(h) > 50 {
-					h = h[1:]
-				}
-				s.fanHistory["cpu"] = h
-			}
-		}
-		if gInfo, ok := data["gpu"].(*gpu.Info); ok {
-			for _, item := range gInfo.GPUs {
-				key := "gpu_" + item.Name
-				if item.TempC > 0 {
-					h := s.tempHistory[key]
-					h = append(h, item.TempC)
-					if len(h) > 50 {
-						h = h[1:]
-					}
-					s.tempHistory[key] = h
-				}
-				if item.FanSpeedRPM > 0 || item.FanSpeedPct > 0 {
-					val := float64(item.FanSpeedRPM)
-					if val == 0 {
-						val = item.FanSpeedPct
-					}
-					h := s.fanHistory[key]
-					h = append(h, val)
-					if len(h) > 50 {
-						h = h[1:]
-					}
-					s.fanHistory[key] = h
-				}
-			}
-		}
-		if sInfo, ok := data["storage"].(*storage.Info); ok {
-			for _, disk := range sInfo.Disks {
-				if disk.TempC > 0 {
-					key := "disk_" + disk.Model
-					h := s.tempHistory[key]
-					h = append(h, float64(disk.TempC))
-					if len(h) > 50 {
-						h = h[1:]
-					}
-					s.tempHistory[key] = h
-				}
-			}
-		}
+	if storageInfo, ok := data["storage"].(*storage.Info); ok {
+		metrics.ApplyStorage(s.rates, storageInfo, now)
 	}
 
 	data["warnings"] = warnings
 	data["timestamp"] = now.Format("15:04:05")
+	data["interval_ms"] = s.interval.Milliseconds()
 
 	s.dataMutex.Lock()
 	s.lastData = data
 	s.dataMutex.Unlock()
+}
+
+// securityHeaders adds a restrictive CSP (the dashboard is fully self-contained)
+// and a few standard hardening headers.
+func securityHeaders(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
@@ -307,8 +220,8 @@ func (s *Server) getAggrData() *output.AggregatedData {
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
 		Hostname:     host,
 		OS:           fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
-		IsAdmin:      false,
-		SectionOrder: []string{"summary", "cpu", "memory", "storage", "gpu", "network", "motherboard", "processes", "battery"},
+		IsAdmin:      s.isAdmin,
+		SectionOrder: collect.Names,
 		Sections:     data,
 		Warnings:     warns,
 	}
@@ -328,26 +241,35 @@ func (s *Server) handleExportTXT(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(txt))
 }
 
+// Fix 13: Use encoding/csv.Writer for proper CSV escaping of special characters.
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	// Simple CSV generation
 	aggr := s.getAggrData()
 	if aggr == nil {
 		http.Error(w, "Data not ready", http.StatusServiceUnavailable)
 		return
 	}
-	// For CSV, we can just use JSON to Map and flatten, or just return JSON and let user convert it.
-	// But let's create a basic CSV for top CPU processes.
 	w.Header().Set("Content-Disposition", "attachment; filename=sysinfo_processes.csv")
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Write([]byte("PID,Name,CPU_Pct,Mem_Pct,User\n"))
+
+	csvWriter := csv.NewWriter(w)
+	defer csvWriter.Flush()
+
+	csvWriter.Write([]string{"PID", "Name", "CPU_Pct", "Mem_Pct", "User"})
 
 	if proc, ok := aggr.Sections["processes"].(*processes.Info); ok {
 		for _, p := range proc.Processes {
-			w.Write([]byte(fmt.Sprintf("%d,\"%s\",%.1f,%.1f,\"%s\"\n", p.PID, p.Name, p.CPU, p.Memory, p.User)))
+			csvWriter.Write([]string{
+				strconv.Itoa(int(p.PID)),
+				p.Name,
+				fmt.Sprintf("%.1f", p.CPU),
+				fmt.Sprintf("%.1f", p.Memory),
+				p.User,
+			})
 		}
 	}
 }
 
+// Fix 10: Generate HTML in memory buffer instead of a temp file to avoid TOCTOU and parallel request issues.
 func (s *Server) handleExportHTML(w http.ResponseWriter, r *http.Request) {
 	aggr := s.getAggrData()
 	if aggr == nil {
@@ -355,15 +277,7 @@ func (s *Server) handleExportHTML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create temp file for GenerateHTML
-	tmpFile := filepath.Join(os.TempDir(), "sysinfo_tmp.html")
-	if err := GenerateHTML(aggr.Sections, tmpFile); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer os.Remove(tmpFile)
-
-	content, err := os.ReadFile(tmpFile)
+	content, err := GenerateHTMLBytes(aggr.Sections)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -374,11 +288,32 @@ func (s *Server) handleExportHTML(w http.ResponseWriter, r *http.Request) {
 	w.Write(content)
 }
 
+// isLocalRequest checks if the HTTP request originates from localhost.
+func isLocalRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback()
+}
+
+// Fix 2: Restrict process kill to localhost-only access.
 func (s *Server) handleProcessKill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
+	// Security: only allow process termination from localhost.
+	if !isLocalRequest(r) {
+		http.Error(w, "Завершение процессов доступно только с локальной машины", http.StatusForbidden)
+		return
+	}
+
 	pidStr := r.URL.Query().Get("pid")
 	if pidStr == "" {
 		http.Error(w, "pid is required", http.StatusBadRequest)
@@ -405,11 +340,17 @@ func (s *Server) handleProcessKill(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"ok"}`))
 }
 
+// Fix 1: Validate device parameter to prevent command injection.
 func (s *Server) handleSmart(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	device := r.URL.Query().Get("device")
 	if device == "" {
 		http.Error(w, "device is required", http.StatusBadRequest)
+		return
+	}
+
+	// Security: only allow safe device names; reject anything path-like.
+	if len(device) > 128 || strings.Contains(device, "..") || !safeDeviceRegex.MatchString(device) {
+		http.Error(w, "invalid device name", http.StatusBadRequest)
 		return
 	}
 
@@ -418,52 +359,58 @@ func (s *Server) handleSmart(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(report))
 }
 
-func (s *Server) handleNetworkHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
-		return
-	}
-	json.NewEncoder(w).Encode(s.netHistory)
-}
-
+// handleDiagnostic runs the full sensor/permission scan. It is expensive, so it
+// is throttled to once every 3 seconds regardless of caller.
 func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-
-	res := diagnostic.Run(r.Context())
-	json.NewEncoder(w).Encode(res)
-}
-
-func (s *Server) handleTempHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
+	s.diagMu.Lock()
+	tooSoon := time.Since(s.lastDiag) < 3*time.Second
+	if !tooSoon {
+		s.lastDiag = time.Now()
+	}
+	s.diagMu.Unlock()
+	if tooSoon {
+		http.Error(w, "diagnostic is throttled, retry shortly", http.StatusTooManyRequests)
 		return
 	}
-	json.NewEncoder(w).Encode(s.tempHistory)
-}
 
-func (s *Server) handleFanHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
+	if err := json.NewEncoder(w).Encode(diagnostic.Run(r.Context())); err != nil {
 		return
 	}
-	json.NewEncoder(w).Encode(s.fanHistory)
+}
+
+// GenerateHTMLBytes creates a standalone HTML report in memory.
+func GenerateHTMLBytes(data map[string]any) ([]byte, error) {
+	indexBytes, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read index.html: %w", err)
+	}
+
+	cssBytes, err := staticFS.ReadFile("static/style.css")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read style.css: %w", err)
+	}
+
+	jsBytes, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read app.js: %w", err)
+	}
+
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal data: %w", err)
+	}
+
+	htmlContent := string(indexBytes)
+	htmlContent = strings.Replace(htmlContent,
+		`<link rel="stylesheet" href="style.css">`,
+		fmt.Sprintf("<style>\n%s\n</style>", cssBytes), 1)
+	htmlContent = strings.Replace(htmlContent,
+		`<script src="app.js"></script>`,
+		fmt.Sprintf("<script>\n%s\n</script>", jsBytes), 1)
+	htmlContent = strings.Replace(htmlContent,
+		`<script id="injected-data" type="application/json"></script>`,
+		fmt.Sprintf(`<script id="injected-data" type="application/json">%s</script>`, jsonData), 1)
+
+	return []byte(htmlContent), nil
 }

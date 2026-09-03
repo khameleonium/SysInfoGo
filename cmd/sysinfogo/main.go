@@ -9,29 +9,24 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/user/sysinfogo/internal/battery"
-	"github.com/user/sysinfogo/internal/cpu"
+	"github.com/user/sysinfogo/internal/collect"
 	"github.com/user/sysinfogo/internal/diagnostic"
-	"github.com/user/sysinfogo/internal/gpu"
 	"github.com/user/sysinfogo/internal/locale"
-	"github.com/user/sysinfogo/internal/memory"
-	"github.com/user/sysinfogo/internal/motherboard"
-	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
-	"github.com/user/sysinfogo/internal/processes"
 	"github.com/user/sysinfogo/internal/render"
 	"github.com/user/sysinfogo/internal/storage"
-	"github.com/user/sysinfogo/internal/summary"
 	"github.com/user/sysinfogo/internal/tui"
 	"github.com/user/sysinfogo/internal/watch"
 	"github.com/user/sysinfogo/internal/web"
 )
 
-const version = "1.7.0"
+// version is overridable at build time with:
+//
+//	-ldflags "-X main.version=X.Y.Z"
+var version = "1.8.0"
 
 var (
 	flagCPU          bool
@@ -184,6 +179,12 @@ func main() {
 		return
 	}
 
+	// A non-positive interval (bad config or `--interval 0`) would panic
+	// time.NewTicker in watch/tui/web. Fall back to the documented default.
+	if flagInterval <= 0 {
+		flagInterval = 2 * time.Second
+	}
+
 	noColor := flagNoColor || flagJSON || !output.IsTTY() || !vtAvailable()
 	if noColor {
 		output.DisableColors()
@@ -216,7 +217,7 @@ func main() {
 	}
 
 	sections := selectedSections()
-	results, warnings := collectSections(ctx, sections)
+	results, warnings := collect.Run(ctx, sections)
 
 	aggr := &output.AggregatedData{
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
@@ -249,7 +250,7 @@ func main() {
 
 func runWeb(ctx context.Context) {
 	cfg := loadConfig()
-	sections := append([]string{"summary"}, allSections()...)
+	sections := collect.Names
 
 	hostAddr := flagHost
 	if flagLocal {
@@ -267,8 +268,8 @@ func runWeb(ctx context.Context) {
 		portStr = "8080"
 	}
 
-	server := web.NewServer(hostAddr, portStr, cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
-		return collectSections(reqCtx, sections)
+	server := web.NewServer(hostAddr, portStr, checkAdmin(), func(reqCtx context.Context) (map[string]any, []output.Warning) {
+		return collect.Run(reqCtx, sections)
 	})
 	if err := server.Start(ctx, flagInterval); err != nil {
 		fmt.Fprintf(os.Stderr, "Web server error: %v\n", err)
@@ -276,108 +277,38 @@ func runWeb(ctx context.Context) {
 	}
 }
 
-func selectedSections() []string {
-	if flagAll {
-		return allSections()
+// sectionsFromFlags returns the section names explicitly requested via
+// per-section flags, in canonical order.
+func sectionsFromFlags() []string {
+	want := map[string]bool{
+		"cpu": flagCPU, "memory": flagRAM, "storage": flagStorage, "gpu": flagGPU,
+		"network": flagNetwork, "motherboard": flagMotherboard,
+		"processes": flagProcesses, "battery": flagBattery,
 	}
-	if flagSummary || (!flagCPU && !flagRAM && !flagStorage && !flagGPU &&
-		!flagNetwork && !flagMotherboard && !flagProcesses && !flagBattery) {
-		return []string{"summary"}
-	}
-
 	var sections []string
-	if flagCPU {
-		sections = append(sections, "cpu")
-	}
-	if flagRAM {
-		sections = append(sections, "memory")
-	}
-	if flagStorage {
-		sections = append(sections, "storage")
-	}
-	if flagGPU {
-		sections = append(sections, "gpu")
-	}
-	if flagNetwork {
-		sections = append(sections, "network")
-	}
-	if flagMotherboard {
-		sections = append(sections, "motherboard")
-	}
-	if flagProcesses {
-		sections = append(sections, "processes")
-	}
-	if flagBattery {
-		sections = append(sections, "battery")
+	for _, name := range collect.Names {
+		if want[name] {
+			sections = append(sections, name)
+		}
 	}
 	return sections
 }
 
-func allSections() []string {
-	return []string{"summary", "cpu", "memory", "storage", "gpu", "network", "motherboard", "processes", "battery"}
-}
-
-func collectSections(ctx context.Context, sections []string) (map[string]any, []output.Warning) {
-	results := make(map[string]any)
-	var warnings []output.Warning
-	var mu sync.Mutex
-
-	var wg sync.WaitGroup
-	for _, name := range sections {
-		wg.Add(1)
-		go func(n string) {
-			defer wg.Done()
-			info, warns := collectSection(ctx, n)
-
-			mu.Lock()
-			results[n] = info
-			warnings = append(warnings, warns...)
-			mu.Unlock()
-		}(name)
+func selectedSections() []string {
+	if flagAll {
+		return collect.Names
 	}
-	wg.Wait()
-	return results, warnings
-}
-
-func collectSection(ctx context.Context, name string) (any, []output.Warning) {
-	switch name {
-	case "summary":
-		info, warns, _ := summary.Collect(ctx)
-		return info, warns
-	case "cpu":
-		info, warns, _ := cpu.Collect(ctx)
-		return info, warns
-	case "memory":
-		info, warns, _ := memory.Collect(ctx)
-		return info, warns
-	case "storage":
-		info, warns, _ := storage.Collect(ctx)
-		return info, warns
-	case "gpu":
-		info, warns, _ := gpu.Collect(ctx)
-		return info, warns
-	case "network":
-		info, warns, _ := network.Collect(ctx)
-		return info, warns
-	case "motherboard":
-		info, warns, _ := motherboard.Collect(ctx)
-		return info, warns
-	case "processes":
-		info, warns, _ := processes.Collect(ctx)
-		return info, warns
-	case "battery":
-		info, warns, _ := battery.Collect(ctx)
-		return info, warns
-	default:
-		return nil, nil
+	sections := sectionsFromFlags()
+	if flagSummary || len(sections) == 0 {
+		return []string{"summary"}
 	}
+	return sections
 }
 
 func runTUI(ctx context.Context) {
-	sections := allSections() // TUI dashboard needs all sections
 	cfg := loadConfig()
 	app := tui.NewApp(flagInterval, flagAllProcesses, cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
-		return collectSections(reqCtx, sections)
+		return collect.Run(reqCtx, collect.Names)
 	})
 	if err := app.Run(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
@@ -395,42 +326,16 @@ func runWatch(ctx context.Context, noColor bool) {
 
 	w.Run(ctx,
 		func(reqCtx context.Context) (map[string]any, []output.Warning) {
-			return collectSections(reqCtx, sections)
+			return collect.Run(reqCtx, sections)
 		},
 	)
 }
 
 func watchSections() []string {
 	if flagAll {
-		return allSections()
+		return collect.Names
 	}
-
-	var sections []string
-	if flagCPU {
-		sections = append(sections, "cpu")
-	}
-	if flagRAM {
-		sections = append(sections, "memory")
-	}
-	if flagStorage {
-		sections = append(sections, "storage")
-	}
-	if flagGPU {
-		sections = append(sections, "gpu")
-	}
-	if flagNetwork {
-		sections = append(sections, "network")
-	}
-	if flagMotherboard {
-		sections = append(sections, "motherboard")
-	}
-	if flagProcesses {
-		sections = append(sections, "processes")
-	}
-	if flagBattery {
-		sections = append(sections, "battery")
-	}
-
+	sections := sectionsFromFlags()
 	if len(sections) == 0 {
 		return []string{"cpu", "memory", "processes"}
 	}
@@ -466,12 +371,11 @@ func usage() {
 	b.WriteString("  -m, --motherboard  " + t("Материнская плата и BIOS/UEFI") + "\n")
 	b.WriteString("  -p, --processes    " + t("Топ процессов по CPU и RAM") + "\n")
 	b.WriteString("      --all-processes " + t("Отобразить все процессы (вместо топ 10)") + "\n")
-	b.WriteString("  --init-config      " + t("Создать файл sysinfogo_config.json со значениями по умолчанию") + "\n")
-	b.WriteString("  --init-locale      " + t("Создать файл sysinfogo_locale.json со словарём (опционально)") + "\n")
 	b.WriteString("  -b, --battery      " + t("Информация о батарее") + "\n")
-	b.WriteString("  -w, --watch        " + t("Режим реального времени") + "\n")
-	b.WriteString("  -t, --tui          " + t("Интерактивный TUI дашборд") + "\n")
-	b.WriteString("      --web          " + t("Запустить веб-сервер дашборда") + "\n")
+	b.WriteString("  -d, --diagnostic   " + t("Глубокая диагностика датчиков, подсистем и прав доступа") + "\n")
+	b.WriteString("  -w, --watch        " + t("Режим реального времени (текстовый, обновление в терминале)") + "\n")
+	b.WriteString("  -t, --tui          " + t("Интерактивный TUI дашборд в терминале") + "\n")
+	b.WriteString("      --web          " + t("Запустить веб-дашборд (открыть в браузере)") + "\n")
 	b.WriteString("  -P, --port         " + t("Порт веб-сервера (по умолчанию 8080)") + "\n")
 	b.WriteString("      --host         " + t("Хост связывания веб-сервера (по умолчанию 0.0.0.0)") + "\n")
 	b.WriteString("  -l, --local        " + t("Запуск веб-сервера чисто локально (127.0.0.1)") + "\n")
@@ -483,16 +387,23 @@ func usage() {
 	b.WriteString("      --log          " + t("Путь к CSV-файлу для записи метрик") + "\n")
 	b.WriteString("      --log-append   " + t("Дописывать в CSV-файл вместо перезаписи") + "\n")
 	b.WriteString("      --summary      " + t("Общая сводка (по умолчанию)") + "\n")
+	b.WriteString("      --html <файл>  " + t("Сохранить автономный HTML-отчёт и выйти") + "\n")
+	b.WriteString("  --init-config      " + t("Создать sysinfogo_config.json со значениями по умолчанию") + "\n")
+	b.WriteString("  --init-locale      " + t("Создать sysinfogo_locale.json со словарём для перевода") + "\n")
 	b.WriteString("  -h, --help         " + t("Справка") + "\n")
 	b.WriteString("      --version      " + t("Версия утилиты") + "\n\n")
 	b.WriteString(t("Примеры:") + "\n")
-	b.WriteString("  sysinfogo                    " + t("# Сводка") + "\n")
-	b.WriteString("  sysinfogo -s                 " + t("# Список накопителей с индексами [a], [b]") + "\n")
-	b.WriteString("  sysinfogo -smart a           " + t("# SMART-отчёт для накопителя [a]") + "\n")
-	b.WriteString("  sysinfogo --cpu --ram        " + t("# CPU и RAM") + "\n")
-	b.WriteString("  sysinfogo -a --json          " + t("# Все разделы в JSON") + "\n")
-	b.WriteString("  sysinfogo -w --interval 5s   " + t("# Watch каждые 5с") + "\n")
-	b.WriteString("  sysinfogo -c -g -w --log s.log  " + t("# CPU+GPU в watch с логом") + "\n")
+	b.WriteString("  sysinfogo                      " + t("# Краткая сводка о системе") + "\n")
+	b.WriteString("  sysinfogo -a                   " + t("# Все разделы, подробно") + "\n")
+	b.WriteString("  sysinfogo -s                   " + t("# Накопители со списком индексов [a], [b]") + "\n")
+	b.WriteString("  sysinfogo -smart a             " + t("# Полный SMART-отчёт для накопителя [a]") + "\n")
+	b.WriteString("  sysinfogo --cpu --ram          " + t("# Только процессор и память") + "\n")
+	b.WriteString("  sysinfogo -a --json            " + t("# Все разделы в JSON (для скриптов)") + "\n")
+	b.WriteString("  sysinfogo -d                   " + t("# Диагностика: что видят датчики и хватает ли прав") + "\n")
+	b.WriteString("  sysinfogo -t                   " + t("# Интерактивный дашборд в терминале") + "\n")
+	b.WriteString("  sysinfogo --web -l             " + t("# Веб-дашборд только для этого компьютера (127.0.0.1:8080)") + "\n")
+	b.WriteString("  sysinfogo -w -c -g --interval 5s  " + t("# CPU+GPU в реальном времени, раз в 5 секунд") + "\n")
+	b.WriteString("  sysinfogo -a --html report.html  " + t("# Автономный HTML-отчёт одним файлом") + "\n")
 	fmt.Print(b.String())
 }
 

@@ -31,7 +31,6 @@ type Info struct {
 	Model          string     `json:"model,omitempty"`
 	Manufacturer   string     `json:"manufacturer,omitempty"`
 	Spec           string     `json:"spec,omitempty"`
-	Timings        string     `json:"timings,omitempty"`
 	TotalSlots     int        `json:"total_slots,omitempty"`
 	UsedSlots      int        `json:"used_slots,omitempty"`
 	Slots          []SlotInfo `json:"slots,omitempty"`

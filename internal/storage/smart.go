@@ -12,7 +12,7 @@ func cleanDiskDeviceName(dev string) string {
 	if dev == "" {
 		return dev
 	}
-	
+
 	// If e.g. /dev/mmcblk1p1 or /dev/mmcblk1p -> /dev/mmcblk1
 	if strings.Contains(dev, "mmcblk") {
 		idx := strings.Index(dev, "mmcblk")
@@ -60,7 +60,7 @@ func cleanDiskDeviceName(dev string) string {
 // GetSmartReportForDevice returns SMART report or fallback disk status for a device name.
 func GetSmartReportForDevice(ctx context.Context, deviceName string) string {
 	devName := cleanDiskDeviceName(deviceName)
-	
+
 	// Try to match disk info from collector
 	var matchedDisk DiskInfo
 	matchedDisk.DeviceName = devName
@@ -136,7 +136,7 @@ func GetSmartReport(ctx context.Context, d DiskInfo) string {
 
 	healthStr := d.Health
 	if healthStr == "" {
-		healthStr = "OK"
+		healthStr = "неизвестно"
 	}
 	b.WriteString(fmt.Sprintf("Здоровье (Health): %s", healthStr))
 	if d.HealthPct > 0 {
@@ -169,12 +169,27 @@ func GetSmartReport(ctx context.Context, d DiskInfo) string {
 	return b.String()
 }
 
+// smartHealthMarkers are the smartctl lines that carry the device's own
+// overall-health verdict (ATA and SCSI/SAS respectively).
+var smartHealthMarkers = []string{
+	"SMART overall-health self-assessment result:",
+	"SMART Health Status:",
+}
+
 func parseSmartOutput(raw string, d *DiskInfo) {
 	lines := strings.Split(raw, "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
+		}
+
+		for _, marker := range smartHealthMarkers {
+			if idx := strings.Index(line, marker); idx >= 0 {
+				if v := strings.TrimSpace(line[idx+len(marker):]); v != "" {
+					d.Health = v // verbatim: PASSED / FAILED / OK
+				}
+			}
 		}
 
 		if strings.Contains(line, "Temperature_Celsius") || (strings.Contains(line, "Temperature") && !strings.Contains(line, "Sensor") && d.TempC == 0) {
@@ -280,22 +295,15 @@ func parseSmartValue(line string) (float64, bool) {
 	return 0, false
 }
 
+// assessHealth downgrades the verdict when SMART reports a concrete failure
+// signal. It never invents a positive verdict: with no smartctl self-assessment
+// and no bad attributes, Health is left as-is (possibly "").
 func assessHealth(d *DiskInfo) {
+	if strings.Contains(strings.ToUpper(d.Health), "FAIL") {
+		d.Health = "FAILED"
+		return
+	}
 	if d.ReallocSec > 0 || d.Errors > 0 {
 		d.Health = "WARNING"
-		d.HealthPct = 50
-		return
 	}
-	if d.TempC > 55 {
-		d.Health = "WARNING"
-		d.HealthPct = 70
-		return
-	}
-	if d.WearoutPct > 80 {
-		d.Health = "WARNING"
-		d.HealthPct = 20
-		return
-	}
-	d.Health = "OK"
-	d.HealthPct = 100
 }

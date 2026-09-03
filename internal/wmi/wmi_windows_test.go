@@ -1,33 +1,38 @@
 package wmi
 
 import (
-	"reflect"
+	"context"
 	"testing"
 )
 
-func TestParseList(t *testing.T) {
-	raw := "Name=Test\r\nValue=123\r\n\r\nName=Test2\r\nValue=456\r\n\r\n"
-	records := ParseList(raw)
-
-	if len(records) != 2 {
-		t.Fatalf("Expected 2 records, got %d", len(records))
+func TestSplitFields(t *testing.T) {
+	got := splitFields("A, B ,C")
+	want := []string{"A", "B", "C"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
-
-	expected1 := map[string]string{"Name": "Test", "Value": "123"}
-	if !reflect.DeepEqual(records[0], expected1) {
-		t.Errorf("First record mismatch: expected %v, got %v", expected1, records[0])
-	}
-
-	expected2 := map[string]string{"Name": "Test2", "Value": "456"}
-	if !reflect.DeepEqual(records[1], expected2) {
-		t.Errorf("Second record mismatch: expected %v, got %v", expected2, records[1])
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("field %d: got %q, want %q", i, got[i], want[i])
+		}
 	}
 }
 
-func TestParseListEmpty(t *testing.T) {
-	raw := "\r\n\r\n"
-	records := ParseList(raw)
-	if len(records) != 0 {
-		t.Errorf("Expected 0 records, got %d", len(records))
+func TestQueryRecordsCaching(t *testing.T) {
+	// Win32_ComputerSystem is static, so a second call must hit the cache and
+	// return the identical slice header.
+	a := QueryRecords(context.Background(), "Win32_ComputerSystem", "Name", "")
+	b := QueryRecords(context.Background(), "Win32_ComputerSystem", "Name", "")
+	if len(a) == 0 {
+		t.Skip("Win32_ComputerSystem unavailable")
+	}
+	if &a[0] != &b[0] {
+		t.Error("expected cached result to be reused")
+	}
+}
+
+func TestQueryRecordsUnknownClass(t *testing.T) {
+	if got := QueryRecords(context.Background(), "Win32_NoSuchClass_xyz", "Name", ""); got != nil {
+		t.Errorf("unknown class: got %v, want nil", got)
 	}
 }

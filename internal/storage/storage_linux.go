@@ -86,8 +86,6 @@ func readBlockDeviceInfo(blockName string) *DiskInfo {
 	d := &DiskInfo{
 		DeviceName: "/dev/" + blockName,
 		Interface:  detectLinuxInterface(blockName),
-		Health:     "Unknown",
-		HealthPct:  0,
 	}
 
 	if model, err := os.ReadFile(sysPath + "/model"); err == nil {
@@ -130,21 +128,23 @@ func readBlockDeviceInfo(blockName string) *DiskInfo {
 	return d
 }
 
+// detectLinuxInterface classifies only device-name prefixes that are
+// unambiguous. sd*/hd* are NOT mapped to SATA because USB, SAS and FireWire
+// disks share the sd* prefix; that stays unknown ("").
 func detectLinuxInterface(name string) string {
 	upper := strings.ToUpper(name)
-	if strings.HasPrefix(upper, "NVME") {
+	switch {
+	case strings.HasPrefix(upper, "NVME"):
 		return "NVMe"
+	case strings.HasPrefix(upper, "MMCBLK"):
+		return "eMMC/SD"
+	case strings.HasPrefix(upper, "VD"):
+		return "virtio"
+	case strings.HasPrefix(upper, "LOOP"):
+		return "loop"
+	default:
+		return ""
 	}
-	if strings.HasPrefix(upper, "SD") || strings.HasPrefix(upper, "HD") {
-		return "SATA"
-	}
-	if strings.HasPrefix(upper, "VD") || strings.HasPrefix(upper, "DM") {
-		return "Virtual"
-	}
-	if strings.HasPrefix(upper, "LOOP") {
-		return "Loop"
-	}
-	return "Unknown"
 }
 
 func collectSmartLinux(ctx context.Context, device string, d *DiskInfo) []output.Warning {

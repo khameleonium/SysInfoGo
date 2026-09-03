@@ -28,7 +28,7 @@ func checkAdminRights() bool {
 
 func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 	report := ComponentReport{ComponentName: "Окружение и Права"}
-	
+
 	adminCheck := CheckItem{
 		Name:  "Права Администратора (Windows)",
 		Value: fmt.Sprintf("Администратор: %v", isAdmin),
@@ -45,8 +45,7 @@ func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 	report.Checks = append(report.Checks, adminCheck)
 
 	wmiCheck := CheckItem{Name: "Служба Windows WMI (winmgmt)"}
-	raw := wmi.QueryList(ctx, "path", "Win32_OperatingSystem", "get", "Caption,Version")
-	if raw != "" {
+	if len(wmi.QueryRecords(ctx, "Win32_OperatingSystem", "Caption,Version", "")) > 0 {
 		wmiCheck.Status = StatusOK
 		wmiCheck.Value = "WMI подсистема отвечает корректно"
 	} else {
@@ -276,9 +275,9 @@ func runStorageDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 			continue
 		}
 		smCheck := CheckItem{Name: fmt.Sprintf("SMART для диска: %s (Disk %d)", d.Model, d.DiskNumber)}
-		if d.HealthPct > 0 && d.Health != "Unknown" {
+		if d.Health != "" && d.Health != "Unknown" {
 			smCheck.Status = StatusOK
-			smCheck.Value = fmt.Sprintf("Здоровье: %s (%.0f%%) | Температура: %.0f°C", d.Health, d.HealthPct, d.TempC)
+			smCheck.Value = fmt.Sprintf("Здоровье: %s | Температура: %.0f°C", d.Health, d.TempC)
 		} else {
 			smCheck.Status = StatusWarn
 			smCheck.ErrorMessage = "SMART атрибуты не считываются"

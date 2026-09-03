@@ -197,9 +197,9 @@ func runStorageDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 			continue
 		}
 		smCheck := CheckItem{Name: fmt.Sprintf("SMART: %s", d.Model)}
-		if d.HealthPct > 0 {
+		if d.Health != "" {
 			smCheck.Status = StatusOK
-			smCheck.Value = fmt.Sprintf("Здоровье: %s (%d%%)", d.Health, d.HealthPct)
+			smCheck.Value = fmt.Sprintf("Здоровье: %s", d.Health)
 		} else {
 			smCheck.Status = StatusWarn
 			smCheck.ErrorMessage = "SMART недоступен"

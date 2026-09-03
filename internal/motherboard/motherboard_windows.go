@@ -16,27 +16,18 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 }
 
 func collectWMI(ctx context.Context, info *Info) {
-	baseboardRaw := wmi.QueryList(ctx, "baseboard", "get", "Manufacturer,Product,SerialNumber")
-	if baseboardRaw != "" {
-		records := wmi.ParseList(baseboardRaw)
-		if len(records) > 0 {
-			info.Manufacturer = records[0]["Manufacturer"]
-			info.Model = records[0]["Product"]
-			info.Serial = records[0]["SerialNumber"]
-		}
+	if r := wmi.QueryRecords(ctx, "Win32_BaseBoard", "Manufacturer,Product,SerialNumber", ""); len(r) > 0 {
+		info.Manufacturer = r[0]["Manufacturer"]
+		info.Model = r[0]["Product"]
+		info.Serial = r[0]["SerialNumber"]
 	}
 
-	biosRaw := wmi.QueryList(ctx, "bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate")
-	if biosRaw != "" {
-		records := wmi.ParseList(biosRaw)
-		if len(records) > 0 {
-			info.BiosVendor = records[0]["Manufacturer"]
-			info.BiosVersion = records[0]["SMBIOSBIOSVersion"]
-			info.BiosDate = records[0]["ReleaseDate"]
-
-			if len(info.BiosDate) >= 8 {
-				info.BiosDate = info.BiosDate[:4] + "-" + info.BiosDate[4:6] + "-" + info.BiosDate[6:8]
-			}
+	if r := wmi.QueryRecords(ctx, "Win32_BIOS", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate", ""); len(r) > 0 {
+		info.BiosVendor = r[0]["Manufacturer"]
+		info.BiosVersion = r[0]["SMBIOSBIOSVersion"]
+		info.BiosDate = r[0]["ReleaseDate"]
+		if len(info.BiosDate) >= 8 {
+			info.BiosDate = info.BiosDate[:4] + "-" + info.BiosDate[4:6] + "-" + info.BiosDate[6:8]
 		}
 	}
 }
