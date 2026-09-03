@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/user/sysinfogo/internal/collect"
 	"github.com/user/sysinfogo/internal/cpu"
 	"github.com/user/sysinfogo/internal/diagnostic"
 	"github.com/user/sysinfogo/internal/gpu"
@@ -280,7 +281,7 @@ func (s *Server) getAggrData() *output.AggregatedData {
 		Hostname:     host,
 		OS:           fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
 		IsAdmin:      s.isAdmin,
-		SectionOrder: []string{"summary", "cpu", "memory", "storage", "gpu", "network", "motherboard", "processes", "battery"},
+		SectionOrder: collect.Names,
 		Sections:     data,
 		Warnings:     warns,
 	}

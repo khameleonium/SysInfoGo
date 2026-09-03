@@ -9,23 +9,15 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/user/sysinfogo/internal/battery"
-	"github.com/user/sysinfogo/internal/cpu"
+	"github.com/user/sysinfogo/internal/collect"
 	"github.com/user/sysinfogo/internal/diagnostic"
-	"github.com/user/sysinfogo/internal/gpu"
 	"github.com/user/sysinfogo/internal/locale"
-	"github.com/user/sysinfogo/internal/memory"
-	"github.com/user/sysinfogo/internal/motherboard"
-	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
-	"github.com/user/sysinfogo/internal/processes"
 	"github.com/user/sysinfogo/internal/render"
 	"github.com/user/sysinfogo/internal/storage"
-	"github.com/user/sysinfogo/internal/summary"
 	"github.com/user/sysinfogo/internal/tui"
 	"github.com/user/sysinfogo/internal/watch"
 	"github.com/user/sysinfogo/internal/web"
@@ -222,7 +214,7 @@ func main() {
 	}
 
 	sections := selectedSections()
-	results, warnings := collectSections(ctx, sections)
+	results, warnings := collect.Run(ctx, sections)
 
 	aggr := &output.AggregatedData{
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
@@ -255,7 +247,7 @@ func main() {
 
 func runWeb(ctx context.Context) {
 	cfg := loadConfig()
-	sections := append([]string{"summary"}, allSections()...)
+	sections := collect.Names
 
 	hostAddr := flagHost
 	if flagLocal {
@@ -274,7 +266,7 @@ func runWeb(ctx context.Context) {
 	}
 
 	server := web.NewServer(hostAddr, portStr, checkAdmin(), cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
-		return collectSections(reqCtx, sections)
+		return collect.Run(reqCtx, sections)
 	})
 	if err := server.Start(ctx, flagInterval); err != nil {
 		fmt.Fprintf(os.Stderr, "Web server error: %v\n", err)
@@ -282,114 +274,38 @@ func runWeb(ctx context.Context) {
 	}
 }
 
-func selectedSections() []string {
-	if flagAll {
-		return allSections()
+// sectionsFromFlags returns the section names explicitly requested via
+// per-section flags, in canonical order.
+func sectionsFromFlags() []string {
+	want := map[string]bool{
+		"cpu": flagCPU, "memory": flagRAM, "storage": flagStorage, "gpu": flagGPU,
+		"network": flagNetwork, "motherboard": flagMotherboard,
+		"processes": flagProcesses, "battery": flagBattery,
 	}
-	if flagSummary || (!flagCPU && !flagRAM && !flagStorage && !flagGPU &&
-		!flagNetwork && !flagMotherboard && !flagProcesses && !flagBattery) {
-		return []string{"summary"}
-	}
-
 	var sections []string
-	if flagCPU {
-		sections = append(sections, "cpu")
-	}
-	if flagRAM {
-		sections = append(sections, "memory")
-	}
-	if flagStorage {
-		sections = append(sections, "storage")
-	}
-	if flagGPU {
-		sections = append(sections, "gpu")
-	}
-	if flagNetwork {
-		sections = append(sections, "network")
-	}
-	if flagMotherboard {
-		sections = append(sections, "motherboard")
-	}
-	if flagProcesses {
-		sections = append(sections, "processes")
-	}
-	if flagBattery {
-		sections = append(sections, "battery")
+	for _, name := range collect.Names {
+		if want[name] {
+			sections = append(sections, name)
+		}
 	}
 	return sections
 }
 
-func allSections() []string {
-	return []string{"summary", "cpu", "memory", "storage", "gpu", "network", "motherboard", "processes", "battery"}
-}
-
-func collectSections(ctx context.Context, sections []string) (map[string]any, []output.Warning) {
-	results := make(map[string]any)
-	var warnings []output.Warning
-	var mu sync.Mutex
-
-	var wg sync.WaitGroup
-	for _, name := range sections {
-		wg.Add(1)
-		go func(n string) {
-			defer wg.Done()
-			info, warns := collectSection(ctx, n)
-
-			mu.Lock()
-			// Skip sections that failed to collect: storing a typed-nil pointer
-			// here would pass `!= nil` interface checks downstream and panic in
-			// the formatters/TUI/web collector loop.
-			if info != nil {
-				results[n] = info
-			}
-			warnings = append(warnings, warns...)
-			mu.Unlock()
-		}(name)
+func selectedSections() []string {
+	if flagAll {
+		return collect.Names
 	}
-	wg.Wait()
-	return results, warnings
-}
-
-// sectionResult normalises a collector's (*T, warnings, error) return into the
-// (any, warnings) shape used by the aggregator. On error or nil payload it
-// returns an untyped nil so callers can reliably detect a missing section.
-func sectionResult[T any](v *T, warns []output.Warning, err error) (any, []output.Warning) {
-	if err != nil || v == nil {
-		return nil, warns
+	sections := sectionsFromFlags()
+	if flagSummary || len(sections) == 0 {
+		return []string{"summary"}
 	}
-	return v, warns
-}
-
-func collectSection(ctx context.Context, name string) (any, []output.Warning) {
-	switch name {
-	case "summary":
-		return sectionResult(summary.Collect(ctx))
-	case "cpu":
-		return sectionResult(cpu.Collect(ctx))
-	case "memory":
-		return sectionResult(memory.Collect(ctx))
-	case "storage":
-		return sectionResult(storage.Collect(ctx))
-	case "gpu":
-		return sectionResult(gpu.Collect(ctx))
-	case "network":
-		return sectionResult(network.Collect(ctx))
-	case "motherboard":
-		return sectionResult(motherboard.Collect(ctx))
-	case "processes":
-		return sectionResult(processes.Collect(ctx))
-	case "battery":
-		return sectionResult(battery.Collect(ctx))
-	default:
-		return nil, nil
-	}
+	return sections
 }
 
 func runTUI(ctx context.Context) {
-	sections := allSections() // TUI dashboard needs all sections
 	cfg := loadConfig()
 	app := tui.NewApp(flagInterval, flagAllProcesses, cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
-		return collectSections(reqCtx, sections)
+		return collect.Run(reqCtx, collect.Names)
 	})
 	if err := app.Run(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
@@ -407,42 +323,16 @@ func runWatch(ctx context.Context, noColor bool) {
 
 	w.Run(ctx,
 		func(reqCtx context.Context) (map[string]any, []output.Warning) {
-			return collectSections(reqCtx, sections)
+			return collect.Run(reqCtx, sections)
 		},
 	)
 }
 
 func watchSections() []string {
 	if flagAll {
-		return allSections()
+		return collect.Names
 	}
-
-	var sections []string
-	if flagCPU {
-		sections = append(sections, "cpu")
-	}
-	if flagRAM {
-		sections = append(sections, "memory")
-	}
-	if flagStorage {
-		sections = append(sections, "storage")
-	}
-	if flagGPU {
-		sections = append(sections, "gpu")
-	}
-	if flagNetwork {
-		sections = append(sections, "network")
-	}
-	if flagMotherboard {
-		sections = append(sections, "motherboard")
-	}
-	if flagProcesses {
-		sections = append(sections, "processes")
-	}
-	if flagBattery {
-		sections = append(sections, "battery")
-	}
-
+	sections := sectionsFromFlags()
 	if len(sections) == 0 {
 		return []string{"cpu", "memory", "processes"}
 	}
