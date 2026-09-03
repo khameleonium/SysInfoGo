@@ -265,7 +265,7 @@ func runWeb(ctx context.Context) {
 		portStr = "8080"
 	}
 
-	server := web.NewServer(hostAddr, portStr, checkAdmin(), cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
+	server := web.NewServer(hostAddr, portStr, checkAdmin(), func(reqCtx context.Context) (map[string]any, []output.Warning) {
 		return collect.Run(reqCtx, sections)
 	})
 	if err := server.Start(ctx, flagInterval); err != nil {

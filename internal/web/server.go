@@ -18,9 +18,7 @@ import (
 	"time"
 
 	"github.com/user/sysinfogo/internal/collect"
-	"github.com/user/sysinfogo/internal/cpu"
 	"github.com/user/sysinfogo/internal/diagnostic"
-	"github.com/user/sysinfogo/internal/gpu"
 	"github.com/user/sysinfogo/internal/locale"
 	"github.com/user/sysinfogo/internal/metrics"
 	"github.com/user/sysinfogo/internal/network"
@@ -34,12 +32,6 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
-// maxHistoryPoints limits the number of data points per metric key.
-const maxHistoryPoints = 50
-
-// maxHistoryKeys limits the total number of unique keys to prevent unbounded map growth (e.g. Docker veth interfaces).
-const maxHistoryKeys = 100
-
 // safeDeviceRegex allows a bare block-device name (sda, nvme0n1, pd0, disk0),
 // optionally prefixed with "/dev/". No embedded slashes, so path traversal into
 // the smartctl argument is impossible.
@@ -49,54 +41,42 @@ type Server struct {
 	host      string
 	port      string
 	isAdmin   bool
+	interval  time.Duration
 	collect   func(ctx context.Context) (map[string]any, []output.Warning)
 	dataMutex sync.RWMutex
 	lastData  map[string]any
+	rates     *metrics.Tracker
 
-	bgNetHistory bool
-	netHistory   map[string][]float64
-	tempHistory  map[string][]float64
-	fanHistory   map[string][]float64
-
-	rates *metrics.Tracker
+	diagMu   sync.Mutex
+	lastDiag time.Time
 }
 
-func NewServer(host string, port string, isAdmin bool, bgNetHistory bool, collect func(ctx context.Context) (map[string]any, []output.Warning)) *Server {
+func NewServer(host, port string, isAdmin bool, collect func(ctx context.Context) (map[string]any, []output.Warning)) *Server {
 	return &Server{
-		host:         host,
-		port:         port,
-		isAdmin:      isAdmin,
-		collect:      collect,
-		bgNetHistory: bgNetHistory,
-		netHistory:   make(map[string][]float64),
-		tempHistory:  make(map[string][]float64),
-		fanHistory:   make(map[string][]float64),
-		rates:        metrics.NewTracker(),
+		host:    host,
+		port:    port,
+		isAdmin: isAdmin,
+		collect: collect,
+		rates:   metrics.NewTracker(),
 	}
 }
 
 func (s *Server) Start(ctx context.Context, interval time.Duration) error {
-	// Start collector loop
+	s.interval = interval
 	go s.collectorLoop(ctx, interval)
 
-	// Setup HTTP Handlers
 	mux := http.NewServeMux()
 
-	// Serve static files
 	staticContent, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return err
 	}
 	mux.Handle("/", http.FileServer(http.FS(staticContent)))
 
-	// API endpoints
 	mux.HandleFunc("/api/info", s.handleAPI)
 	mux.HandleFunc("/api/locale", s.handleLocale)
 	mux.HandleFunc("/api/process/terminate", s.handleProcessKill)
 	mux.HandleFunc("/api/smart", s.handleSmart)
-	mux.HandleFunc("/api/network/history", s.handleNetworkHistory)
-	mux.HandleFunc("/api/temp/history", s.handleTempHistory)
-	mux.HandleFunc("/api/fan/history", s.handleFanHistory)
 	mux.HandleFunc("/api/export/txt", s.handleExportTXT)
 	mux.HandleFunc("/api/export/csv", s.handleExportCSV)
 	mux.HandleFunc("/api/export/html", s.handleExportHTML)
@@ -107,10 +87,10 @@ func (s *Server) Start(ctx context.Context, interval time.Duration) error {
 		bindAddr = ":" + s.port
 	}
 
-	// Fix 9: HTTP server timeouts to prevent Slowloris attacks and goroutine leaks.
+	// HTTP server timeouts guard against Slowloris and goroutine leaks.
 	server := &http.Server{
 		Addr:           bindAddr,
-		Handler:        mux,
+		Handler:        securityHeaders(mux),
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   30 * time.Second,
 		IdleTimeout:    60 * time.Second,
@@ -162,80 +142,40 @@ func (s *Server) collectorLoop(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// appendHistory appends a value to a history slice, keeping it bounded to maxHistoryPoints.
-func appendHistory(hist []float64, val float64) []float64 {
-	hist = append(hist, val)
-	if len(hist) > maxHistoryPoints {
-		hist = hist[1:]
-	}
-	return hist
-}
-
 func (s *Server) updateData(ctx context.Context) {
 	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	data, warnings := s.collect(ctxTimeout)
-
 	now := time.Now()
 
-	// Lock before touching shared state (netHistory, tempHistory, fanHistory, rates).
-	s.dataMutex.Lock()
-	defer s.dataMutex.Unlock()
-
-	netInfo, _ := data["network"].(*network.Info)
-	metrics.ApplyNetwork(s.rates, netInfo, now)
+	if netInfo, ok := data["network"].(*network.Info); ok {
+		metrics.ApplyNetwork(s.rates, netInfo, now)
+	}
 	if storageInfo, ok := data["storage"].(*storage.Info); ok {
 		metrics.ApplyStorage(s.rates, storageInfo, now)
 	}
 
-	if s.bgNetHistory && netInfo != nil {
-		for _, iface := range netInfo.Interfaces {
-			if _, known := s.netHistory[iface.Name]; !known && len(s.netHistory) >= maxHistoryKeys {
-				continue
-			}
-			s.netHistory[iface.Name] = appendHistory(s.netHistory[iface.Name], iface.SpeedRecvMbps+iface.SpeedSentMbps)
-		}
-	}
-
-	if s.bgNetHistory {
-		if cInfo, ok := data["cpu"].(*cpu.Info); ok {
-			if cInfo.PackageTemp > 0 {
-				s.tempHistory["cpu"] = appendHistory(s.tempHistory["cpu"], cInfo.PackageTemp)
-			}
-			if cInfo.FanSpeedRPM > 0 && len(s.fanHistory) < maxHistoryKeys {
-				s.fanHistory["cpu"] = appendHistory(s.fanHistory["cpu"], float64(cInfo.FanSpeedRPM))
-			}
-		}
-		if gInfo, ok := data["gpu"].(*gpu.Info); ok {
-			for _, item := range gInfo.GPUs {
-				key := "gpu_" + item.Name
-				if item.TempC > 0 && len(s.tempHistory) < maxHistoryKeys {
-					s.tempHistory[key] = appendHistory(s.tempHistory[key], item.TempC)
-				}
-				if (item.FanSpeedRPM > 0 || item.FanSpeedPct > 0) && len(s.fanHistory) < maxHistoryKeys {
-					val := float64(item.FanSpeedRPM)
-					if val == 0 {
-						val = item.FanSpeedPct
-					}
-					s.fanHistory[key] = appendHistory(s.fanHistory[key], val)
-				}
-			}
-		}
-		if sInfo, ok := data["storage"].(*storage.Info); ok {
-			for _, disk := range sInfo.Disks {
-				if disk.TempC > 0 && len(s.tempHistory) < maxHistoryKeys {
-					key := "disk_" + disk.Model
-					s.tempHistory[key] = appendHistory(s.tempHistory[key], float64(disk.TempC))
-				}
-			}
-		}
-	}
-
 	data["warnings"] = warnings
 	data["timestamp"] = now.Format("15:04:05")
+	data["interval_ms"] = s.interval.Milliseconds()
 
+	s.dataMutex.Lock()
 	s.lastData = data
+	s.dataMutex.Unlock()
+}
+
+// securityHeaders adds a restrictive CSP (the dashboard is fully self-contained)
+// and a few standard hardening headers.
+func securityHeaders(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
@@ -419,50 +359,24 @@ func (s *Server) handleSmart(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(report))
 }
 
-func (s *Server) handleNetworkHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
-		return
-	}
-	json.NewEncoder(w).Encode(s.netHistory)
-}
-
+// handleDiagnostic runs the full sensor/permission scan. It is expensive, so it
+// is throttled to once every 3 seconds regardless of caller.
 func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	res := diagnostic.Run(r.Context())
-	json.NewEncoder(w).Encode(res)
-}
-
-func (s *Server) handleTempHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
+	s.diagMu.Lock()
+	tooSoon := time.Since(s.lastDiag) < 3*time.Second
+	if !tooSoon {
+		s.lastDiag = time.Now()
+	}
+	s.diagMu.Unlock()
+	if tooSoon {
+		http.Error(w, "diagnostic is throttled, retry shortly", http.StatusTooManyRequests)
 		return
 	}
-	json.NewEncoder(w).Encode(s.tempHistory)
-}
 
-func (s *Server) handleFanHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-
-	s.dataMutex.RLock()
-	defer s.dataMutex.RUnlock()
-
-	if !s.bgNetHistory {
-		w.Write([]byte("{}"))
+	if err := json.NewEncoder(w).Encode(diagnostic.Run(r.Context())); err != nil {
 		return
 	}
-	json.NewEncoder(w).Encode(s.fanHistory)
 }
 
 // GenerateHTMLBytes creates a standalone HTML report in memory.
