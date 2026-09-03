@@ -23,7 +23,10 @@ import (
 	"github.com/user/sysinfogo/internal/web"
 )
 
-const version = "1.7.0"
+// version is overridable at build time with:
+//
+//	-ldflags "-X main.version=X.Y.Z"
+var version = "1.8.0"
 
 var (
 	flagCPU          bool
@@ -368,12 +371,11 @@ func usage() {
 	b.WriteString("  -m, --motherboard  " + t("Материнская плата и BIOS/UEFI") + "\n")
 	b.WriteString("  -p, --processes    " + t("Топ процессов по CPU и RAM") + "\n")
 	b.WriteString("      --all-processes " + t("Отобразить все процессы (вместо топ 10)") + "\n")
-	b.WriteString("  --init-config      " + t("Создать файл sysinfogo_config.json со значениями по умолчанию") + "\n")
-	b.WriteString("  --init-locale      " + t("Создать файл sysinfogo_locale.json со словарём (опционально)") + "\n")
 	b.WriteString("  -b, --battery      " + t("Информация о батарее") + "\n")
-	b.WriteString("  -w, --watch        " + t("Режим реального времени") + "\n")
-	b.WriteString("  -t, --tui          " + t("Интерактивный TUI дашборд") + "\n")
-	b.WriteString("      --web          " + t("Запустить веб-сервер дашборда") + "\n")
+	b.WriteString("  -d, --diagnostic   " + t("Глубокая диагностика датчиков, подсистем и прав доступа") + "\n")
+	b.WriteString("  -w, --watch        " + t("Режим реального времени (текстовый, обновление в терминале)") + "\n")
+	b.WriteString("  -t, --tui          " + t("Интерактивный TUI дашборд в терминале") + "\n")
+	b.WriteString("      --web          " + t("Запустить веб-дашборд (открыть в браузере)") + "\n")
 	b.WriteString("  -P, --port         " + t("Порт веб-сервера (по умолчанию 8080)") + "\n")
 	b.WriteString("      --host         " + t("Хост связывания веб-сервера (по умолчанию 0.0.0.0)") + "\n")
 	b.WriteString("  -l, --local        " + t("Запуск веб-сервера чисто локально (127.0.0.1)") + "\n")
@@ -385,16 +387,23 @@ func usage() {
 	b.WriteString("      --log          " + t("Путь к CSV-файлу для записи метрик") + "\n")
 	b.WriteString("      --log-append   " + t("Дописывать в CSV-файл вместо перезаписи") + "\n")
 	b.WriteString("      --summary      " + t("Общая сводка (по умолчанию)") + "\n")
+	b.WriteString("      --html <файл>  " + t("Сохранить автономный HTML-отчёт и выйти") + "\n")
+	b.WriteString("  --init-config      " + t("Создать sysinfogo_config.json со значениями по умолчанию") + "\n")
+	b.WriteString("  --init-locale      " + t("Создать sysinfogo_locale.json со словарём для перевода") + "\n")
 	b.WriteString("  -h, --help         " + t("Справка") + "\n")
 	b.WriteString("      --version      " + t("Версия утилиты") + "\n\n")
 	b.WriteString(t("Примеры:") + "\n")
-	b.WriteString("  sysinfogo                    " + t("# Сводка") + "\n")
-	b.WriteString("  sysinfogo -s                 " + t("# Список накопителей с индексами [a], [b]") + "\n")
-	b.WriteString("  sysinfogo -smart a           " + t("# SMART-отчёт для накопителя [a]") + "\n")
-	b.WriteString("  sysinfogo --cpu --ram        " + t("# CPU и RAM") + "\n")
-	b.WriteString("  sysinfogo -a --json          " + t("# Все разделы в JSON") + "\n")
-	b.WriteString("  sysinfogo -w --interval 5s   " + t("# Watch каждые 5с") + "\n")
-	b.WriteString("  sysinfogo -c -g -w --log s.log  " + t("# CPU+GPU в watch с логом") + "\n")
+	b.WriteString("  sysinfogo                      " + t("# Краткая сводка о системе") + "\n")
+	b.WriteString("  sysinfogo -a                   " + t("# Все разделы, подробно") + "\n")
+	b.WriteString("  sysinfogo -s                   " + t("# Накопители со списком индексов [a], [b]") + "\n")
+	b.WriteString("  sysinfogo -smart a             " + t("# Полный SMART-отчёт для накопителя [a]") + "\n")
+	b.WriteString("  sysinfogo --cpu --ram          " + t("# Только процессор и память") + "\n")
+	b.WriteString("  sysinfogo -a --json            " + t("# Все разделы в JSON (для скриптов)") + "\n")
+	b.WriteString("  sysinfogo -d                   " + t("# Диагностика: что видят датчики и хватает ли прав") + "\n")
+	b.WriteString("  sysinfogo -t                   " + t("# Интерактивный дашборд в терминале") + "\n")
+	b.WriteString("  sysinfogo --web -l             " + t("# Веб-дашборд только для этого компьютера (127.0.0.1:8080)") + "\n")
+	b.WriteString("  sysinfogo -w -c -g --interval 5s  " + t("# CPU+GPU в реальном времени, раз в 5 секунд") + "\n")
+	b.WriteString("  sysinfogo -a --html report.html  " + t("# Автономный HTML-отчёт одним файлом") + "\n")
 	fmt.Print(b.String())
 }
 
