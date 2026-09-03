@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/user/sysinfogo/internal/metrics"
 	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
 	"github.com/user/sysinfogo/internal/render"
@@ -21,20 +22,12 @@ type Watch struct {
 	units        string
 	logger       *CSVLogger
 	sectionOrder []string
-	lastState    *watchState
+	rates        *metrics.Tracker
 	allProcesses bool
 }
 
-type watchState struct {
-	Timestamp time.Time
-	NetSent   map[string]uint64
-	NetRecv   map[string]uint64
-	DiskRead  map[string]uint64
-	DiskWrite map[string]uint64
-}
-
 func New(interval time.Duration, jsonMode, noColor, verbose bool, units, logPath string, logAppend bool, sectionOrder []string, allProcesses bool) (*Watch, error) {
-	w := &Watch{interval: interval, jsonMode: jsonMode, noColor: noColor, verbose: verbose, units: units, sectionOrder: sectionOrder, allProcesses: allProcesses}
+	w := &Watch{interval: interval, jsonMode: jsonMode, noColor: noColor, verbose: verbose, units: units, sectionOrder: sectionOrder, allProcesses: allProcesses, rates: metrics.NewTracker()}
 
 	if logPath != "" {
 		l, err := NewLogger(logPath, logAppend)
@@ -86,53 +79,11 @@ func (w *Watch) render(parentCtx context.Context, collect CollectFn) {
 	}
 
 	now := time.Now()
-
-	if w.lastState == nil {
-		w.lastState = &watchState{
-			Timestamp: now,
-			NetSent:   make(map[string]uint64),
-			NetRecv:   make(map[string]uint64),
-			DiskRead:  make(map[string]uint64),
-			DiskWrite: make(map[string]uint64),
-		}
-	} else {
-		elapsed := now.Sub(w.lastState.Timestamp).Seconds()
-		if elapsed > 0 {
-			if netInfo, ok := data["network"].(*network.Info); ok {
-				for i, iface := range netInfo.Interfaces {
-					if prev, ok := w.lastState.NetRecv[iface.Name]; ok {
-						if iface.BytesRecv >= prev {
-							netInfo.Interfaces[i].SpeedRecvMbps = float64(iface.BytesRecv-prev) * 8 / (1024 * 1024) / elapsed
-						}
-					}
-					if prev, ok := w.lastState.NetSent[iface.Name]; ok {
-						if iface.BytesSent >= prev {
-							netInfo.Interfaces[i].SpeedSentMbps = float64(iface.BytesSent-prev) * 8 / (1024 * 1024) / elapsed
-						}
-					}
-					w.lastState.NetRecv[iface.Name] = iface.BytesRecv
-					w.lastState.NetSent[iface.Name] = iface.BytesSent
-				}
-			}
-			if storageInfo, ok := data["storage"].(*storage.Info); ok {
-				for i, disk := range storageInfo.Disks {
-					id := fmt.Sprintf("%d_%s", disk.DiskNumber, disk.Model)
-					if prev, ok := w.lastState.DiskRead[id]; ok {
-						if disk.ReadBytes >= prev {
-							storageInfo.Disks[i].ReadMBps = float64(disk.ReadBytes-prev) / (1024 * 1024) / elapsed
-						}
-					}
-					if prev, ok := w.lastState.DiskWrite[id]; ok {
-						if disk.WriteBytes >= prev {
-							storageInfo.Disks[i].WriteMBps = float64(disk.WriteBytes-prev) / (1024 * 1024) / elapsed
-						}
-					}
-					w.lastState.DiskRead[id] = disk.ReadBytes
-					w.lastState.DiskWrite[id] = disk.WriteBytes
-				}
-			}
-		}
-		w.lastState.Timestamp = now
+	if netInfo, ok := data["network"].(*network.Info); ok {
+		metrics.ApplyNetwork(w.rates, netInfo, now)
+	}
+	if storageInfo, ok := data["storage"].(*storage.Info); ok {
+		metrics.ApplyStorage(w.rates, storageInfo, now)
 	}
 
 	if w.logger != nil {

@@ -24,8 +24,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	var disks []DiskInfo
 	for _, pd := range physDisks {
 		d := pd
-		d.Health = "Unknown"
-		d.HealthPct = 0
 
 		for _, p := range parts {
 			if !strings.HasPrefix(p.Device, "/dev/") {
@@ -66,8 +64,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 			}
 			d := DiskInfo{
 				Model:  p.Device,
-				Health: "Unknown",
-				HealthPct: 0,
 				SizeGB: float64(usage.Total) / (1024 * 1024 * 1024),
 				Partitions: []PartitionInfo{{
 					Name:       p.Device,
@@ -123,12 +119,14 @@ func queryMacPhysDisks(ctx context.Context) []DiskInfo {
 			cur.SizeGB = sizeGB
 		}
 		if strings.Contains(trimmed, "Medium Type:") {
-			cur.MediaType = trimString(trimmed, "Medium Type:")
-			if strings.Contains(strings.ToUpper(cur.MediaType), "SOLID") {
-				cur.MediaType = "SSD"
-			} else {
-				cur.MediaType = "HDD"
+			mt := trimString(trimmed, "Medium Type:")
+			// Normalise only the value macOS actually reported; do not guess HDD.
+			if strings.Contains(strings.ToUpper(mt), "SOLID") {
+				mt = "SSD"
+			} else if strings.Contains(strings.ToUpper(mt), "ROTATIONAL") {
+				mt = "HDD"
 			}
+			cur.MediaType = mt
 		}
 		if strings.Contains(trimmed, "Device Name:") {
 			cur.Serial = trimString(trimmed, "Device Name:")

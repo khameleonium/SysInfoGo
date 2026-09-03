@@ -112,10 +112,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
-	if len(gpus) == 0 {
-		gpus = append(gpus, GPUInfo{Name: "Unknown GPU", Vendor: "Unknown"})
-	}
-
 	return &Info{GPUs: gpus, Displays: displays}, warns, nil
 }
 
@@ -192,5 +188,5 @@ func detectVendor(name string) string {
 	if strings.Contains(upper, "INTEL") {
 		return "Intel"
 	}
-	return "Unknown"
+	return ""
 }

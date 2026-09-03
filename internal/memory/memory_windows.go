@@ -24,7 +24,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		FreeGB:         float64(v.Available) / (1024 * 1024 * 1024),
 		BuffersCacheGB: float64(v.Cached+v.Buffers) / (1024 * 1024 * 1024),
 		UsagePercent:   v.UsedPercent,
-		Timings:        "N/A",
 	}
 
 	if s != nil {
@@ -73,7 +72,7 @@ func collectWMI(ctx context.Context, info *Info) {
 		if typeStr, ok := rec["SMBIOSMemoryType"]; ok && typeStr != "" {
 			if typ, err := strconv.Atoi(typeStr); err == nil {
 				slot.Type = parseMemoryType(typ)
-				if info.Type == "" && slot.Type != "Unknown" {
+				if info.Type == "" && slot.Type != "" {
 					info.Type = slot.Type
 				}
 			}
@@ -81,7 +80,7 @@ func collectWMI(ctx context.Context, info *Info) {
 		if ffStr, ok := rec["FormFactor"]; ok && ffStr != "" {
 			if ff, err := strconv.Atoi(ffStr); err == nil {
 				slot.FormFactor = parseFormFactor(ff)
-				if info.FormFactor == "" && slot.FormFactor != "Unknown" {
+				if info.FormFactor == "" && slot.FormFactor != "" {
 					info.FormFactor = slot.FormFactor
 				}
 			}
@@ -99,10 +98,10 @@ func collectWMI(ctx context.Context, info *Info) {
 	}
 
 	var specParts []string
-	if info.FormFactor != "" && info.FormFactor != "Unknown" {
+	if info.FormFactor != "" {
 		specParts = append(specParts, info.FormFactor)
 	}
-	if info.Type != "" && info.Type != "Unknown" {
+	if info.Type != "" {
 		specParts = append(specParts, info.Type)
 	}
 	typeAndForm := strings.Join(specParts, " ")
@@ -146,23 +145,27 @@ func collectWMI(ctx context.Context, info *Info) {
 	}
 }
 
+// parseFormFactor decodes the Win32_PhysicalMemory.FormFactor enum (MS-CIM).
+// Unrecognised codes return "" (unknown).
 func parseFormFactor(ff int) string {
 	switch ff {
-	case 8:
-		return "DIMM"
-	case 12, 17:
-		return "SO-DIMM"
 	case 7:
 		return "SIMM"
+	case 8:
+		return "DIMM"
+	case 11:
+		return "RIMM"
+	case 12:
+		return "SO-DIMM"
 	case 13:
 		return "SRIMM"
-	case 16:
-		return "RIMM"
 	default:
-		return "DIMM"
+		return ""
 	}
 }
 
+// parseMemoryType decodes the SMBIOS Memory Device "Type" enum
+// (SMBIOS spec, table 7.18.2). Unrecognised codes return "" (unknown).
 func parseMemoryType(typ int) string {
 	switch typ {
 	case 20:
@@ -173,11 +176,19 @@ func parseMemoryType(typ int) string {
 		return "DDR3"
 	case 26:
 		return "DDR4"
+	case 27:
+		return "LPDDR"
+	case 28:
+		return "LPDDR2"
+	case 29:
+		return "LPDDR3"
+	case 30:
+		return "LPDDR4"
 	case 34:
 		return "DDR5"
 	case 35:
 		return "LPDDR5"
 	default:
-		return "Unknown"
+		return ""
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/user/sysinfogo/internal/gpu"
 	mem "github.com/user/sysinfogo/internal/memory"
 	"github.com/user/sysinfogo/internal/network"
+	"github.com/user/sysinfogo/internal/output"
 	"github.com/user/sysinfogo/internal/processes"
 	"github.com/user/sysinfogo/internal/storage"
 	"github.com/user/sysinfogo/internal/summary"
@@ -221,7 +222,7 @@ func (a *App) updateWidgets(data map[string]any) {
 		for i := 0; i < limit; i++ {
 			proc := p.Processes[i]
 			a.processesWidget.SetCell(i+1, 0, tview.NewTableCell(fmt.Sprintf("%d", proc.PID)))
-			a.processesWidget.SetCell(i+1, 1, tview.NewTableCell(truncate(proc.Name, 15)))
+			a.processesWidget.SetCell(i+1, 1, tview.NewTableCell(output.Truncate(proc.Name, 15)))
 			a.processesWidget.SetCell(i+1, 2, tview.NewTableCell(fmt.Sprintf("%.1f", proc.CPU)))
 			a.processesWidget.SetCell(i+1, 3, tview.NewTableCell(fmt.Sprintf("%.1f", proc.Memory)))
 		}
@@ -240,7 +241,7 @@ func (a *App) updateWidgets(data map[string]any) {
 			if i >= 5 {
 				break
 			} // show max 5
-			a.storageWidget.SetCell(i+1, 0, tview.NewTableCell(truncate(d.Model, 10)))
+			a.storageWidget.SetCell(i+1, 0, tview.NewTableCell(output.Truncate(d.Model, 10)))
 			a.storageWidget.SetCell(i+1, 1, tview.NewTableCell(fmt.Sprintf("%.1f GB", d.SizeGB)))
 			a.storageWidget.SetCell(i+1, 2, tview.NewTableCell("-"))
 		}
@@ -262,34 +263,13 @@ func (a *App) updateWidgets(data map[string]any) {
 				ip = iface.IPv4[0]
 			}
 
-			txrx := fmt.Sprintf("%s / %s", formatBytes(iface.BytesSent), formatBytes(iface.BytesRecv))
+			txrx := fmt.Sprintf("%s / %s", output.FormatBytes(iface.BytesSent), output.FormatBytes(iface.BytesRecv))
 
-			a.networkWidget.SetCell(i+1, 0, tview.NewTableCell(truncate(iface.Name, 15)))
+			a.networkWidget.SetCell(i+1, 0, tview.NewTableCell(output.Truncate(iface.Name, 15)))
 			a.networkWidget.SetCell(i+1, 1, tview.NewTableCell(ip))
 			a.networkWidget.SetCell(i+1, 2, tview.NewTableCell(txrx))
 		}
 	}
 
 	a.updateGraphWidget()
-}
-
-func truncate(s string, maxLen int) string {
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
-	}
-	return string(runes[:maxLen-1]) + "…"
-}
-
-func formatBytes(bytes uint64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
-	}
-	div, exp := uint64(unit), 0
-	for n := bytes / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }

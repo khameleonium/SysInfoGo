@@ -31,3 +31,64 @@ func TestParseListEmpty(t *testing.T) {
 		t.Errorf("Expected 0 records, got %d", len(records))
 	}
 }
+
+func TestParseWmicArgs(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantClass string
+		wantField string
+		wantNS    string
+	}{
+		{
+			name:      "standard path query",
+			args:      []string{"path", "Win32_Processor", "get", "L2CacheSize,L3CacheSize"},
+			wantClass: "Win32_Processor",
+			wantField: "L2CacheSize,L3CacheSize",
+			wantNS:    "",
+		},
+		{
+			name:      "namespace:class format",
+			args:      []string{"path", "root\\OpenHardwareMonitor:Sensor", "get", "Name,Value,SensorType"},
+			wantClass: "Sensor",
+			wantField: "Name,Value,SensorType",
+			wantNS:    "root\\OpenHardwareMonitor",
+		},
+		{
+			name:      "baseboard alias",
+			args:      []string{"baseboard", "get", "Manufacturer,Product,SerialNumber"},
+			wantClass: "Win32_BaseBoard",
+			wantField: "Manufacturer,Product,SerialNumber",
+			wantNS:    "",
+		},
+		{
+			name:      "bios alias",
+			args:      []string{"bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate"},
+			wantClass: "Win32_BIOS",
+			wantField: "Manufacturer,SMBIOSBIOSVersion,ReleaseDate",
+			wantNS:    "",
+		},
+		{
+			name:      "empty args",
+			args:      []string{},
+			wantClass: "",
+			wantField: "",
+			wantNS:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			class, fields, ns := parseWmicArgs(tt.args)
+			if class != tt.wantClass {
+				t.Errorf("class: got %q, want %q", class, tt.wantClass)
+			}
+			if fields != tt.wantField {
+				t.Errorf("fields: got %q, want %q", fields, tt.wantField)
+			}
+			if ns != tt.wantNS {
+				t.Errorf("namespace: got %q, want %q", ns, tt.wantNS)
+			}
+		})
+	}
+}

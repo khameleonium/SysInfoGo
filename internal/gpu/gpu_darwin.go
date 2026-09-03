@@ -20,16 +20,15 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	cmd := exec.CommandContext(smartCtx, "system_profiler", "SPDisplaysDataType")
 	out, err := cmd.Output()
 	if err != nil {
-		gpus = append(gpus, GPUInfo{Name: "Unknown GPU", Vendor: "Apple"})
-		return &Info{GPUs: gpus}, warns, nil
+		return &Info{}, warns, nil
 	}
 
-	g := GPUInfo{Vendor: "Apple"}
+	var g GPUInfo
 	lines := strings.Split(string(out), "\n")
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.Contains(trimmed, "Chipset Model:") {
-			g.Name = strings.TrimPrefix(trimmed, "Chipset Model: ")
+			g.Name = strings.TrimSpace(strings.TrimPrefix(trimmed, "Chipset Model:"))
 		}
 		if strings.Contains(trimmed, "VRAM") {
 			var mb int
@@ -40,6 +39,9 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
-	gpus = append(gpus, g)
+	// Only report a GPU macOS actually named.
+	if g.Name != "" {
+		gpus = append(gpus, g)
+	}
 	return &Info{GPUs: gpus}, warns, nil
 }

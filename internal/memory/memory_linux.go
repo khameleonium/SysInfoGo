@@ -21,7 +21,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		FreeGB:         float64(v.Available) / (1024 * 1024 * 1024),
 		BuffersCacheGB: float64(v.Cached+v.Buffers) / (1024 * 1024 * 1024),
 		UsagePercent:   v.UsedPercent,
-		Timings:        "N/A",
 	}
 
 	if s != nil {

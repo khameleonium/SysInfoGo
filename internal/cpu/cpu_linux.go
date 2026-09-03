@@ -42,13 +42,9 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		PhysicalCores:   physical,
 		LogicalCores:    logical,
 		CurrentSpeedGHz: c0.Mhz / 1000.0,
-		BaseSpeedGHz:    c0.Mhz / 1000.0,
-		MaxSpeedGHz:     c0.Mhz / 1000.0,
 		UsagePercent:    usageTotal,
 		UsagePerCore:    usagePerCore,
-		CacheL1DataKB:   0,
 		CacheL2KB:       int(c0.CacheSize),
-		CacheL3KB:       0,
 		InstructionSets: ParseFlags(c0.Flags),
 	}
 

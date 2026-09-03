@@ -35,17 +35,14 @@ func detectVendor(name string) string {
 	if strings.Contains(upper, "INTEL") {
 		return "Intel"
 	}
-	return "Unknown"
+	return ""
 }
 
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	var warns []output.Warning
 	var gpus []GPUInfo
 
-	g := GPUInfo{
-		Name:   "Unknown GPU",
-		Vendor: "Unknown",
-	}
+	var g GPUInfo
 
 	vgaLine := getLspciVGA(ctx)
 	if vgaLine != "" {
@@ -56,18 +53,22 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
-	if g.Vendor == "NVIDIA" {
+	switch g.Vendor {
+	case "NVIDIA":
 		warns = append(warns, collectNvidiaLinux(ctx, &g)...)
-	} else if g.Vendor == "AMD" {
+	case "AMD":
 		warns = append(warns, collectAmdLinux(ctx, &g)...)
-	} else {
+	default:
 		collectNvidiaLinux(ctx, &g)
-		if g.Vendor == "Unknown" {
+		if g.Vendor == "" {
 			collectAmdLinux(ctx, &g)
 		}
 	}
 
-	gpus = append(gpus, g)
+	// Only report a GPU the OS actually told us about.
+	if g.Name != "" {
+		gpus = append(gpus, g)
+	}
 	return &Info{GPUs: gpus}, warns, nil
 }
 

@@ -184,6 +184,12 @@ func main() {
 		return
 	}
 
+	// A non-positive interval (bad config or `--interval 0`) would panic
+	// time.NewTicker in watch/tui/web. Fall back to the documented default.
+	if flagInterval <= 0 {
+		flagInterval = 2 * time.Second
+	}
+
 	noColor := flagNoColor || flagJSON || !output.IsTTY() || !vtAvailable()
 	if noColor {
 		output.DisableColors()
@@ -267,7 +273,7 @@ func runWeb(ctx context.Context) {
 		portStr = "8080"
 	}
 
-	server := web.NewServer(hostAddr, portStr, cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
+	server := web.NewServer(hostAddr, portStr, checkAdmin(), cfg.BackgroundNetworkHistory, func(reqCtx context.Context) (map[string]any, []output.Warning) {
 		return collectSections(reqCtx, sections)
 	})
 	if err := server.Start(ctx, flagInterval); err != nil {
@@ -330,7 +336,12 @@ func collectSections(ctx context.Context, sections []string) (map[string]any, []
 			info, warns := collectSection(ctx, n)
 
 			mu.Lock()
-			results[n] = info
+			// Skip sections that failed to collect: storing a typed-nil pointer
+			// here would pass `!= nil` interface checks downstream and panic in
+			// the formatters/TUI/web collector loop.
+			if info != nil {
+				results[n] = info
+			}
 			warnings = append(warnings, warns...)
 			mu.Unlock()
 		}(name)
@@ -339,35 +350,36 @@ func collectSections(ctx context.Context, sections []string) (map[string]any, []
 	return results, warnings
 }
 
+// sectionResult normalises a collector's (*T, warnings, error) return into the
+// (any, warnings) shape used by the aggregator. On error or nil payload it
+// returns an untyped nil so callers can reliably detect a missing section.
+func sectionResult[T any](v *T, warns []output.Warning, err error) (any, []output.Warning) {
+	if err != nil || v == nil {
+		return nil, warns
+	}
+	return v, warns
+}
+
 func collectSection(ctx context.Context, name string) (any, []output.Warning) {
 	switch name {
 	case "summary":
-		info, warns, _ := summary.Collect(ctx)
-		return info, warns
+		return sectionResult(summary.Collect(ctx))
 	case "cpu":
-		info, warns, _ := cpu.Collect(ctx)
-		return info, warns
+		return sectionResult(cpu.Collect(ctx))
 	case "memory":
-		info, warns, _ := memory.Collect(ctx)
-		return info, warns
+		return sectionResult(memory.Collect(ctx))
 	case "storage":
-		info, warns, _ := storage.Collect(ctx)
-		return info, warns
+		return sectionResult(storage.Collect(ctx))
 	case "gpu":
-		info, warns, _ := gpu.Collect(ctx)
-		return info, warns
+		return sectionResult(gpu.Collect(ctx))
 	case "network":
-		info, warns, _ := network.Collect(ctx)
-		return info, warns
+		return sectionResult(network.Collect(ctx))
 	case "motherboard":
-		info, warns, _ := motherboard.Collect(ctx)
-		return info, warns
+		return sectionResult(motherboard.Collect(ctx))
 	case "processes":
-		info, warns, _ := processes.Collect(ctx)
-		return info, warns
+		return sectionResult(processes.Collect(ctx))
 	case "battery":
-		info, warns, _ := battery.Collect(ctx)
-		return info, warns
+		return sectionResult(battery.Collect(ctx))
 	default:
 		return nil, nil
 	}

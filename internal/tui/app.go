@@ -6,6 +6,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
+	"github.com/user/sysinfogo/internal/metrics"
 	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
 )
@@ -13,8 +14,8 @@ import (
 type CollectFn func(ctx context.Context) (map[string]any, []output.Warning)
 
 type App struct {
-	app              *tview.Application
-	pages            *tview.Pages
+	app   *tview.Application
+	pages *tview.Pages
 
 	collectFn        CollectFn
 	interval         time.Duration
@@ -26,8 +27,7 @@ type App struct {
 	bgNetHistory     bool
 	netHistory       map[string][]float64
 	activeGraphIface string
-	lastNetData      map[string]network.InterfaceInfo
-	lastNetTime      time.Time
+	rates            *metrics.Tracker
 
 	// Widgets
 	killModal       *tview.Modal
@@ -53,8 +53,7 @@ func NewApp(interval time.Duration, allProcesses bool, bgNetHistory bool, collec
 		allProcesses: allProcesses,
 		bgNetHistory: bgNetHistory,
 		netHistory:   make(map[string][]float64),
-		lastNetData:  make(map[string]network.InterfaceInfo),
-		lastNetTime:  time.Now(),
+		rates:        metrics.NewTracker(),
 	}
 
 	a.initWidgets()
@@ -96,43 +95,39 @@ func (a *App) Run(parentCtx context.Context) error {
 func (a *App) updateData(ctx context.Context) {
 	data, _ := a.collectFn(ctx)
 
-	// Record network history if available
-	if nwInfo, ok := data["network"].(*network.Info); ok {
-		now := time.Now()
-		elapsed := now.Sub(a.lastNetTime).Seconds()
-		if elapsed > 0 {
-			for i, iface := range nwInfo.Interfaces {
-				if last, exists := a.lastNetData[iface.Name]; exists {
-					// Convert bytes diff to Mbps: (bytes * 8) / (1024*1024) / seconds
-					recvDiff := iface.BytesRecv - last.BytesRecv
-					sentDiff := iface.BytesSent - last.BytesSent
-					iface.SpeedRecvMbps = float64(recvDiff*8) / 1000000.0 / elapsed
-					iface.SpeedSentMbps = float64(sentDiff*8) / 1000000.0 / elapsed
-				}
-				a.lastNetData[iface.Name] = iface
-				nwInfo.Interfaces[i] = iface // update the original slice with calculated speeds
-
-				// We only keep the last 50 points
-				hist := a.netHistory[iface.Name]
-
-				// Total throughput for this interface (Tx + Rx)
-				val := iface.SpeedRecvMbps + iface.SpeedSentMbps
-				hist = append(hist, val)
-
-				if len(hist) > 50 {
-					hist = hist[1:]
-				}
-				a.netHistory[iface.Name] = hist
-			}
-		}
-		a.lastNetTime = now
-	}
-
-	// Update widgets in the main thread
+	// All mutation of shared App state (lastData, netHistory, rates) happens on
+	// the tview event-loop goroutine to avoid a data race with the input
+	// handlers and updateGraphWidget.
 	a.app.QueueUpdateDraw(func() {
 		a.lastData = data
+		a.recordNetHistory(data)
 		a.updateWidgets(data)
 	})
+}
+
+// recordNetHistory fills per-interface speeds and keeps a bounded ring of the
+// last 50 throughput samples per interface. Runs on the event-loop goroutine.
+func (a *App) recordNetHistory(data map[string]any) {
+	nwInfo, ok := data["network"].(*network.Info)
+	if !ok {
+		return
+	}
+	metrics.ApplyNetwork(a.rates, nwInfo, time.Now())
+
+	live := make(map[string]struct{}, len(nwInfo.Interfaces))
+	for _, iface := range nwInfo.Interfaces {
+		live[iface.Name] = struct{}{}
+		hist := append(a.netHistory[iface.Name], iface.SpeedRecvMbps+iface.SpeedSentMbps)
+		if len(hist) > 50 {
+			hist = hist[1:]
+		}
+		a.netHistory[iface.Name] = hist
+	}
+	for name := range a.netHistory {
+		if _, ok := live[name]; !ok {
+			delete(a.netHistory, name)
+		}
+	}
 }
 
 func (a *App) setupBindings() {

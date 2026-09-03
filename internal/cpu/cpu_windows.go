@@ -24,12 +24,11 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	}
 	c0 := cpuInfos[0]
 
-	physical, err := cpu.CountsWithContext(ctx, false)
-	if err != nil {
-		physical = runtime.NumCPU() / 2
-	}
+	// Physical core count: 0 (unknown) if the OS query fails — never guessed
+	// from the logical count, which is wrong for non-SMT parts.
+	physical, _ := cpu.CountsWithContext(ctx, false)
 	logical, err := cpu.CountsWithContext(ctx, true)
-	if err != nil {
+	if err != nil || logical == 0 {
 		logical = runtime.NumCPU()
 	}
 
@@ -48,19 +47,18 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		Architecture:    runtime.GOARCH,
 		PhysicalCores:   physical,
 		LogicalCores:    logical,
-		CurrentSpeedGHz: c0.Mhz / 1000.0,
 		UsagePercent:    usageTotal,
 		UsagePerCore:    usagePerCore,
-		CacheL1DataKB:   0,
 		CacheL2KB:       int(c0.CacheSize),
-		CacheL3KB:       0,
 		InstructionSets: ParseFlags(c0.Flags),
 	}
 
+	// gopsutil surfaces Win32_Processor.MaxClockSpeed as Mhz on Windows: that is
+	// the rated maximum, not the live clock. Base and real-time current clock
+	// are not available without perf counters, so they stay unknown.
 	if c0.Mhz > 0 {
-		info.BaseSpeedGHz = c0.Mhz / 1000.0
+		info.MaxSpeedGHz = c0.Mhz / 1000.0
 	}
-	info.MaxSpeedGHz = info.BaseSpeedGHz
 
 	rawProc := wmi.QueryList(ctx, "path", "Win32_Processor", "get", "L2CacheSize,L3CacheSize,MaxClockSpeed")
 	if rawProc != "" {
@@ -128,8 +126,8 @@ func collectTempWindows(ctx context.Context, info *Info) {
 		}
 	}
 
-	// 2. Try MSAcpi_ThermalZoneTemperature
-	raw := wmi.QueryList(ctx, "path", "MSAcpi_ThermalZoneTemperature", "get", "CurrentTemperature")
+	// 2. Try MSAcpi_ThermalZoneTemperature (lives in root\WMI, not root\cimv2)
+	raw := wmi.QueryList(ctx, "path", "root\\WMI:MSAcpi_ThermalZoneTemperature", "get", "CurrentTemperature")
 	if raw != "" {
 		records := wmi.ParseList(raw)
 		for _, rec := range records {
