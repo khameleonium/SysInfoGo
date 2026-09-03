@@ -291,7 +291,7 @@ Windows/Linux/macOS ничего доустанавливать не нужно.
 ```bash
 git clone https://github.com/khameleonium/SysInfoGo.git
 cd SysInfoGo
-go build -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o sysinfogo ./cmd/sysinfogo
+go build -ldflags "-s -w" -o sysinfogo ./cmd/sysinfogo
 ```
 
 ### Кросс-компиляция

@@ -4,6 +4,7 @@
 set -euo pipefail
 
 version="$(git describe --tags --always 2>/dev/null || echo dev)"
+version="${version#v}"   # tags are vX.Y.Z, main.version wants X.Y.Z
 ldflags="-s -w -X main.version=${version}"
 
 targets=(

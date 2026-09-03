@@ -5,6 +5,7 @@ $ErrorActionPreference = "Stop"
 
 $version = (git describe --tags --always 2>$null)
 if (-not $version) { $version = "dev" }
+$version = $version -replace '^v', ''   # tags are vX.Y.Z, main.version wants X.Y.Z
 $ldflags = "-s -w -X main.version=$version"
 
 $targets = @(
