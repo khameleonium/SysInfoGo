@@ -4,6 +4,9 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/user/sysinfogo/internal/network"
+	"github.com/user/sysinfogo/internal/storage"
 )
 
 func approx(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
@@ -59,5 +62,33 @@ func TestTrackerForget(t *testing.T) {
 	// "a" retained
 	if got := tr.Mbps("a", 1_000_001, now.Add(time.Second)); got == 0 {
 		t.Fatal("retained key should produce a non-zero rate")
+	}
+}
+
+func TestApplyNetworkDoesNotWipeStorageTracker(t *testing.T) {
+	tr := NewTracker()
+	t0 := time.Unix(100, 0)
+
+	net1 := &network.Info{Interfaces: []network.InterfaceInfo{{Name: "eth0", BytesRecv: 1000, BytesSent: 500}}}
+	st1 := &storage.Info{Disks: []storage.DiskInfo{{DiskNumber: 0, Model: "NVMe0", ReadBytes: 1_000_000, WriteBytes: 2_000_000}}}
+
+	ApplyNetwork(tr, net1, t0)
+	ApplyStorage(tr, st1, t0)
+
+	t1 := t0.Add(time.Second)
+	net2 := &network.Info{Interfaces: []network.InterfaceInfo{{Name: "eth0", BytesRecv: 1_001_000, BytesSent: 500}}}
+	st2 := &storage.Info{Disks: []storage.DiskInfo{{DiskNumber: 0, Model: "NVMe0", ReadBytes: 6_000_000, WriteBytes: 4_000_000}}}
+
+	ApplyNetwork(tr, net2, t1)
+	ApplyStorage(tr, st2, t1)
+
+	if !approx(st2.Disks[0].ReadMBps, 5.0) {
+		t.Fatalf("ReadMBps = %v, want 5.0 (ApplyNetwork must not wipe disk tracker keys)", st2.Disks[0].ReadMBps)
+	}
+	if !approx(st2.Disks[0].WriteMBps, 2.0) {
+		t.Fatalf("WriteMBps = %v, want 2.0", st2.Disks[0].WriteMBps)
+	}
+	if !approx(net2.Interfaces[0].SpeedRecvMbps, 8.0) {
+		t.Fatalf("SpeedRecvMbps = %v, want 8.0", net2.Interfaces[0].SpeedRecvMbps)
 	}
 }

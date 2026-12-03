@@ -50,7 +50,9 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 			g.VRAMMB = int(ramBytes / (1024 * 1024))
 		}
 
-		warns = append(warns, collectNvidia(ctx, &g)...)
+		if g.Vendor == "NVIDIA" {
+			warns = append(warns, collectNvidia(ctx, &g)...)
+		}
 		gpus = append(gpus, g)
 
 		if hRes > 0 && vRes > 0 {
@@ -113,42 +115,61 @@ func isVirtualAdapter(name, pnpID string) bool {
 }
 
 func collectNvidia(ctx context.Context, g *GPUInfo) []output.Warning {
+	if g.Vendor != "NVIDIA" {
+		return nil
+	}
 	smartCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(smartCtx, "nvidia-smi",
-		"--query-gpu=temperature.gpu,utilization.gpu,utilization.memory,fan.speed,power.draw,memory.total",
+		"--query-gpu=name,temperature.gpu,utilization.gpu,utilization.memory,fan.speed,power.draw,memory.total",
 		"--format=csv,noheader,nounits")
 	out, err := cmd.Output()
 	if err != nil {
-		if g.Vendor == "NVIDIA" {
-			return []output.Warning{{
-				Message: "nvidia-smi не найден или недоступен",
-				OSHint:  "Убедитесь, что драйверы NVIDIA корректно установлены",
-			}}
-		}
-		return nil
+		return []output.Warning{{
+			Section: "gpu",
+			Message: "nvidia-smi не найден или недоступен",
+			OSHint:  "Убедитесь, что драйверы NVIDIA корректно установлены",
+		}}
 	}
 
-	fields := strings.Split(strings.TrimSpace(string(out)), ",")
-	if len(fields) >= 1 {
-		fmt.Sscanf(strings.TrimSpace(fields[0]), "%f", &g.TempC)
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return nil
 	}
+	// On multi-NVIDIA hosts, match by GPU name when possible; otherwise use the first line.
+	chosen := lines[0]
+	targetLower := strings.ToLower(strings.TrimSpace(g.Name))
+	for _, ln := range lines {
+		parts := strings.SplitN(ln, ",", 2)
+		if len(parts) > 0 && targetLower != "" {
+			smiName := strings.ToLower(strings.TrimSpace(parts[0]))
+			if smiName != "" && (strings.Contains(targetLower, smiName) || strings.Contains(smiName, targetLower)) {
+				chosen = ln
+				break
+			}
+		}
+	}
+
+	fields := strings.Split(strings.TrimSpace(chosen), ",")
 	if len(fields) >= 2 {
-		fmt.Sscanf(strings.TrimSpace(fields[1]), "%f", &g.GPULoadPct)
+		fmt.Sscanf(strings.TrimSpace(fields[1]), "%f", &g.TempC)
 	}
 	if len(fields) >= 3 {
-		fmt.Sscanf(strings.TrimSpace(fields[2]), "%f", &g.VRAMLoadPct)
+		fmt.Sscanf(strings.TrimSpace(fields[2]), "%f", &g.GPULoadPct)
 	}
 	if len(fields) >= 4 {
-		fmt.Sscanf(strings.TrimSpace(fields[3]), "%f", &g.FanSpeedPct)
+		fmt.Sscanf(strings.TrimSpace(fields[3]), "%f", &g.VRAMLoadPct)
 	}
 	if len(fields) >= 5 {
-		fmt.Sscanf(strings.TrimSpace(fields[4]), "%f", &g.PowerWatts)
+		fmt.Sscanf(strings.TrimSpace(fields[4]), "%f", &g.FanSpeedPct)
 	}
 	if len(fields) >= 6 {
+		fmt.Sscanf(strings.TrimSpace(fields[5]), "%f", &g.PowerWatts)
+	}
+	if len(fields) >= 7 {
 		var totalMB int
-		if _, err := fmt.Sscanf(strings.TrimSpace(fields[5]), "%d", &totalMB); err == nil && totalMB > 0 {
+		if _, err := fmt.Sscanf(strings.TrimSpace(fields[6]), "%d", &totalMB); err == nil && totalMB > 0 {
 			g.VRAMMB = totalMB
 		}
 	}

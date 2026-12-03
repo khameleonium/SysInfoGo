@@ -5,7 +5,51 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
+
+type smartCacheEntry struct {
+	raw string
+	at  time.Time
+}
+
+var (
+	smartCacheMu  sync.Mutex
+	smartCacheMap = make(map[string]smartCacheEntry)
+)
+
+const smartCacheTTL = 30 * time.Second
+
+// collectSmartCached executes `smartctl -H -A -- <target>` with a short TTL
+// cache so live polling in Web/TUI does not spawn smartctl every 2 seconds.
+func collectSmartCached(ctx context.Context, target string, d *DiskInfo) {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.HasPrefix(target, "-") {
+		return
+	}
+
+	smartCacheMu.Lock()
+	entry, ok := smartCacheMap[target]
+	smartCacheMu.Unlock()
+	if ok && time.Since(entry.at) < smartCacheTTL {
+		if entry.raw != "" {
+			parseSmartOutput(entry.raw, d)
+		}
+		return
+	}
+
+	out, _, err := ExecSmartctl(ctx, "-H", "-A", "--", target)
+	raw := ""
+	if IsSmartctlOutputUsable(out, err) {
+		raw = string(out)
+		parseSmartOutput(raw, d)
+	}
+
+	smartCacheMu.Lock()
+	smartCacheMap[target] = smartCacheEntry{raw: raw, at: time.Now()}
+	smartCacheMu.Unlock()
+}
 
 func cleanDiskDeviceName(dev string) string {
 	dev = strings.TrimSpace(dev)
@@ -86,13 +130,16 @@ func GetSmartReport(ctx context.Context, d DiskInfo) string {
 	}
 
 	devName := cleanDiskDeviceName(d.DeviceName)
+	if devName == "" || strings.HasPrefix(devName, "-") {
+		return "Ошибка: некорректное имя устройства для SMART."
+	}
 	devArg := devName
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && !strings.HasPrefix(devName, "/dev/") {
 		devArg = "/dev/" + devName
 	}
 
-	out, status, err := ExecSmartctl(ctx, "-a", devArg)
-	if err == nil && len(out) > 0 {
+	out, status, err := ExecSmartctl(ctx, "-a", "--", devArg)
+	if IsSmartctlOutputUsable(out, err) {
 		if strings.Contains(status, "системная версия") || strings.Contains(status, "встроенный") {
 			return fmt.Sprintf("[%s]\n\n%s", status, string(out))
 		}
@@ -225,7 +272,7 @@ func parseSmartOutput(raw string, d *DiskInfo) {
 					IsWarning: v > 0,
 				})
 			}
-		} else if strings.Contains(line, "Media_Wearout") || strings.Contains(line, "Wear_Leveling") || strings.Contains(line, "Percentage Used") {
+		} else if strings.Contains(line, "Percentage Used") {
 			if v, ok := parseSmartValue(line); ok {
 				if v > 0 {
 					d.WearoutPct = v
@@ -234,6 +281,17 @@ func parseSmartOutput(raw string, d *DiskInfo) {
 					Name:      "Percentage Used",
 					RawValue:  fmt.Sprintf("%.0f%%", v),
 					IsWarning: v > 80,
+				})
+			}
+		} else if strings.Contains(line, "Media_Wearout") || strings.Contains(line, "Wear_Leveling") {
+			// On SATA SSDs, Media_Wearout_Indicator / Wear_Leveling_Count
+			// normalized VALUE starts at 100 (new) and counts down to 0, while
+			// RAW_VALUE is erase count — never treat RAW_VALUE as "% worn out".
+			if v, ok := parseSmartValue(line); ok {
+				d.SMART = append(d.SMART, SMARTIndicator{
+					Name:      "Wear Leveling",
+					RawValue:  fmt.Sprintf("%.0f", v),
+					IsWarning: false,
 				})
 			}
 		} else if strings.Contains(line, "Unsafe Shutdowns") {
@@ -276,7 +334,10 @@ func parseSmartValue(line string) (float64, bool) {
 	} else {
 		parts := strings.Fields(line)
 		if len(parts) >= 10 {
-			valStr := parts[len(parts)-1]
+			// Standard smartctl ATA table has 10 columns; column index 9 is
+			// RAW_VALUE. Trailing annotations like "(Min/Max 18/47)" sit at
+			// indices >= 10, so always read parts[9] rather than the last token.
+			valStr := parts[9]
 			var f float64
 			if _, err := fmt.Sscanf(valStr, "%f", &f); err == nil {
 				return f, true

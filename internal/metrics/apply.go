@@ -12,7 +12,7 @@ import (
 // byte-counter deltas since the previous call, and drops trackers for
 // interfaces that have disappeared.
 func ApplyNetwork(t *Tracker, info *network.Info, now time.Time) {
-	if info == nil {
+	if t == nil || info == nil {
 		return
 	}
 	keep := make(map[string]struct{}, len(info.Interfaces)*2)
@@ -24,18 +24,23 @@ func ApplyNetwork(t *Tracker, info *network.Info, now time.Time) {
 		info.Interfaces[i].SpeedRecvMbps = t.Mbps(rx, info.Interfaces[i].BytesRecv, now)
 		info.Interfaces[i].SpeedSentMbps = t.Mbps(tx, info.Interfaces[i].BytesSent, now)
 	}
-	t.Forget(keep)
+	t.ForgetPrefix("net:", keep)
 }
 
 // ApplyStorage fills ReadMBps / WriteMBps on every disk from the byte-counter
-// deltas since the previous call.
+// deltas since the previous call, and drops trackers for removed disks.
 func ApplyStorage(t *Tracker, info *storage.Info, now time.Time) {
-	if info == nil {
+	if t == nil || info == nil {
 		return
 	}
+	keep := make(map[string]struct{}, len(info.Disks)*2)
 	for i := range info.Disks {
 		id := strconv.Itoa(info.Disks[i].DiskNumber) + "_" + info.Disks[i].Model
-		info.Disks[i].ReadMBps = t.MBps("disk:r:"+id, info.Disks[i].ReadBytes, now)
-		info.Disks[i].WriteMBps = t.MBps("disk:w:"+id, info.Disks[i].WriteBytes, now)
+		rk, wk := "disk:r:"+id, "disk:w:"+id
+		keep[rk] = struct{}{}
+		keep[wk] = struct{}{}
+		info.Disks[i].ReadMBps = t.MBps(rk, info.Disks[i].ReadBytes, now)
+		info.Disks[i].WriteMBps = t.MBps(wk, info.Disks[i].WriteBytes, now)
 	}
+	t.ForgetPrefix("disk:", keep)
 }

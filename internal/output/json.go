@@ -21,7 +21,8 @@ func (f *JSONFormatter) Format(data *AggregatedData) string {
 		b, err = json.Marshal(data)
 	}
 	if err != nil {
-		return `{"error": "failed to marshal json"}`
+		errObj, _ := json.Marshal(map[string]string{"error": "failed to marshal json: " + err.Error()})
+		return string(errObj) + "\n"
 	}
 	return string(b) + "\n"
 }

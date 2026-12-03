@@ -5,6 +5,8 @@ import (
 	"os"
 	"runtime"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/host"
 )
 
 type Status string
@@ -43,9 +45,13 @@ type DiagnosticResult struct {
 
 func Run(ctx context.Context) *DiagnosticResult {
 	hostname, _ := os.Hostname()
+	kernel := runtime.GOARCH
+	if kv, err := host.KernelVersionWithContext(ctx); err == nil && kv != "" {
+		kernel = kv
+	}
 	result := &DiagnosticResult{
 		OS:        runtime.GOOS,
-		Kernel:    runtime.GOARCH,
+		Kernel:    kernel,
 		Hostname:  hostname,
 		Timestamp: time.Now(),
 	}

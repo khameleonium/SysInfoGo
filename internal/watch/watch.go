@@ -47,6 +47,7 @@ func (w *Watch) Run(ctx context.Context, collect CollectFn) {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
 
 	w.render(ctx, collect)
 
@@ -55,6 +56,8 @@ func (w *Watch) Run(ctx context.Context, collect CollectFn) {
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-sigCh:
 			return
 		case <-ticker.C:

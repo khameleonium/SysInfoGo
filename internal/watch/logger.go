@@ -17,6 +17,20 @@ type CSVLogger struct {
 }
 
 func NewLogger(path string, appendMode bool) (*CSVLogger, error) {
+	var existingHeader []string
+	if appendMode {
+		// If appending to a non-empty CSV file, reuse its existing header row
+		// so we never write a duplicate header in the middle of the file.
+		if rf, err := os.Open(path); err == nil {
+			r := csv.NewReader(rf)
+			r.Comma = ';'
+			if hdr, rErr := r.Read(); rErr == nil && len(hdr) > 0 {
+				existingHeader = hdr
+			}
+			_ = rf.Close() // best-effort close of read-only header peek
+		}
+	}
+
 	flag := os.O_CREATE | os.O_WRONLY
 	if appendMode {
 		flag |= os.O_APPEND
@@ -33,7 +47,7 @@ func NewLogger(path string, appendMode bool) (*CSVLogger, error) {
 	w.Comma = ';'
 	w.UseCRLF = true
 
-	return &CSVLogger{file: f, writer: w}, nil
+	return &CSVLogger{file: f, writer: w, header: existingHeader}, nil
 }
 
 func (l *CSVLogger) WriteRow(ts time.Time, data map[string]any) error {
@@ -64,12 +78,17 @@ func (l *CSVLogger) WriteRow(ts time.Time, data map[string]any) error {
 		return err
 	}
 	l.writer.Flush()
-	return nil
+	return l.writer.Error()
 }
 
 func (l *CSVLogger) Close() error {
 	l.writer.Flush()
-	return l.file.Close()
+	flushErr := l.writer.Error()
+	closeErr := l.file.Close()
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
 func flatten(prefix string, v any, out map[string]string) {

@@ -76,6 +76,10 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 		return nil, err
 	}
 	service := svcRaw.ToIDispatch()
+	if service == nil {
+		_ = svcRaw.Clear() // best-effort VARIANT cleanup when non-dispatch
+		return nil, fmt.Errorf("wmi: ConnectServer returned nil IDispatch")
+	}
 	defer service.Release()
 
 	rowsRaw, err := oleutil.CallMethod(service, "ExecQuery", wql)
@@ -83,6 +87,10 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 		return nil, err
 	}
 	rows := rowsRaw.ToIDispatch()
+	if rows == nil {
+		_ = rowsRaw.Clear() // best-effort VARIANT cleanup when non-dispatch
+		return nil, fmt.Errorf("wmi: ExecQuery returned nil IDispatch")
+	}
 	defer rows.Release()
 
 	countVar, err := oleutil.GetProperty(rows, "Count")
@@ -90,6 +98,7 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 		return nil, err
 	}
 	count := int(countVar.Val)
+	_ = countVar.Clear() // best-effort VARIANT cleanup
 
 	records := make([]map[string]string, 0, count)
 	for i := 0; i < count; i++ {
@@ -98,6 +107,10 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 			continue
 		}
 		item := itemRaw.ToIDispatch()
+		if item == nil {
+			_ = itemRaw.Clear() // best-effort VARIANT cleanup
+			continue
+		}
 
 		rec := make(map[string]string, len(fields))
 		for _, f := range fields {
@@ -105,10 +118,25 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 			if err != nil {
 				continue
 			}
-			if v := prop.Value(); v != nil {
-				rec[f] = strings.TrimSpace(fmt.Sprintf("%v", v))
+			if prop.VT&ole.VT_ARRAY != 0 {
+				if arr := prop.ToArray(); arr != nil {
+					var parts []string
+					for _, elem := range arr.ToValueArray() {
+						if elem == nil {
+							continue
+						}
+						if trimmed := strings.TrimSpace(fmt.Sprintf("%v", elem)); trimmed != "" {
+							parts = append(parts, trimmed)
+						}
+					}
+					if len(parts) > 0 {
+						rec[f] = strings.Join(parts, ",")
+					}
+				}
+			} else if v := prop.Value(); v != nil {
+				rec[f] = formatVariantValue(v)
 			}
-			prop.Clear()
+			_ = prop.Clear() // best-effort VARIANT cleanup
 		}
 		item.Release()
 
@@ -117,6 +145,27 @@ func comQuery(namespace, wql string, fields []string) ([]map[string]string, erro
 		}
 	}
 	return records, nil
+}
+
+// formatVariantValue converts a go-ole VARIANT value (including SafeArrays
+// like DNSServerSearchOrder) into a trimmed string.
+func formatVariantValue(v any) string {
+	switch val := v.(type) {
+	case []string:
+		return strings.TrimSpace(strings.Join(val, ","))
+	case []any:
+		parts := make([]string, 0, len(val))
+		for _, elem := range val {
+			if elem != nil {
+				if s := strings.TrimSpace(fmt.Sprintf("%v", elem)); s != "" {
+					parts = append(parts, s)
+				}
+			}
+		}
+		return strings.Join(parts, ",")
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
 }
 
 // isDynamicQuery returns true for classes whose data changes at runtime and so
@@ -149,6 +198,9 @@ func splitFields(fields string) []string {
 // data changes (battery, sensors, fans) are always queried live. Use
 // QueryRecordsLive for data that changes but is not covered by isDynamicQuery
 // (e.g. disk topology).
+// QueryRecords executes a WMI query and returns each row as a read-only
+// field->string map. Static classes are cached for the process lifetime;
+// callers must not mutate the returned maps.
 func QueryRecords(ctx context.Context, class, fields, namespace string) []map[string]string {
 	if isDynamicQuery(class) {
 		return QueryRecordsLive(ctx, class, fields, namespace)
@@ -172,7 +224,10 @@ func QueryRecords(ctx context.Context, class, fields, namespace string) []map[st
 }
 
 // QueryRecordsLive is QueryRecords without any caching.
-func QueryRecordsLive(_ context.Context, class, fields, namespace string) []map[string]string {
+func QueryRecordsLive(ctx context.Context, class, fields, namespace string) []map[string]string {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	fieldList := splitFields(fields)
 	wql := fmt.Sprintf("SELECT %s FROM %s", strings.Join(fieldList, ", "), class)
 	records, err := comQuery(namespace, wql, fieldList)

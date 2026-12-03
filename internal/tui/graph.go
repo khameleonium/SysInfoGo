@@ -9,11 +9,12 @@ import (
 	"github.com/user/sysinfogo/internal/locale"
 )
 
-var blocks = []rune(" ▂▃▄▅▆▇█")
+// 8 non-empty eighth-height block glyphs (levelHere 1..8).
+var blocks = []rune("▁▂▃▄▅▆▇█")
 
-func generateBarChart(data []float64, width, height int) string {
+func generateBarChart(data []float64, width, height int) (string, float64) {
 	if len(data) == 0 || width <= 0 || height <= 0 {
-		return ""
+		return "", 0
 	}
 
 	var max float64
@@ -23,8 +24,9 @@ func generateBarChart(data []float64, width, height int) string {
 		}
 	}
 
-	if max == 0 {
-		max = 1
+	scaleMax := max
+	if scaleMax <= 0 {
+		scaleMax = 1
 	}
 
 	cols := make([]float64, width)
@@ -41,7 +43,10 @@ func generateBarChart(data []float64, width, height int) string {
 	for y := height - 1; y >= 0; y-- {
 		for x := 0; x < width; x++ {
 			val := cols[x]
-			levels := int((val / max) * float64(height*8))
+			levels := int((val / scaleMax) * float64(height*8))
+			if val > 0 && levels == 0 {
+				levels = 1 // keep non-zero low traffic visible
+			}
 			levelHere := levels - y*8
 			if levelHere <= 0 {
 				sb.WriteRune(' ')
@@ -54,7 +59,7 @@ func generateBarChart(data []float64, width, height int) string {
 		sb.WriteString("\n")
 	}
 
-	return sb.String()
+	return sb.String(), max
 }
 
 func (a *App) showNetworkGraph(ifaceName string) {
@@ -72,8 +77,9 @@ func (a *App) showNetworkGraph(ifaceName string) {
 	}
 
 	a.graphWidget.SetBorder(true).
-		SetTitle(fmt.Sprintf(" %s: %s ", T("Активность сети"), ifaceName)).
+		SetTitle(fmt.Sprintf(" %s: %s ", T("Активность сети"), tview.Escape(ifaceName))).
 		SetTitleColor(tcell.ColorGreen)
+	a.graphWidget.SetText("[yellow]" + T("Сбор данных…") + "[-]")
 
 	flex := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(a.graphWidget, 0, 1, false).
@@ -83,7 +89,7 @@ func (a *App) showNetworkGraph(ifaceName string) {
 		AddItem(nil, 0, 1, false).
 		AddItem(tview.NewFlex().SetDirection(tview.FlexRow).
 			AddItem(nil, 0, 1, false).
-			AddItem(flex, 15, 1, true).
+			AddItem(flex, 0, 6, true).
 			AddItem(nil, 0, 1, false), 0, 8, true).
 		AddItem(nil, 0, 1, false)
 
@@ -100,7 +106,13 @@ func (a *App) showNetworkGraph(ifaceName string) {
 	a.pages.AddPage("graph_modal", popup, true, true)
 	a.app.SetFocus(flex)
 
-	a.updateGraphWidget()
+	// Schedule an immediate post-layout redraw so GetInnerRect() is non-zero
+	// right away instead of leaving the chart blank until the next 2s tick.
+	go func() {
+		a.app.QueueUpdateDraw(func() {
+			a.updateGraphWidget()
+		})
+	}()
 }
 
 func (a *App) updateGraphWidget() {
@@ -110,17 +122,20 @@ func (a *App) updateGraphWidget() {
 
 	hist := a.netHistory[a.activeGraphIface]
 	_, _, width, height := a.graphWidget.GetInnerRect()
-	if width <= 0 || height <= 0 {
+	if width <= 0 || height <= 1 {
 		return
 	}
 
-	chart := generateBarChart(hist, width, height-1)
-
-	var current float64
-	if len(hist) > 0 {
-		current = hist[len(hist)-1]
+	T := locale.T
+	if len(hist) == 0 {
+		a.graphWidget.SetText("[yellow]" + T("Сбор данных…") + "[-]")
+		return
 	}
 
-	text := fmt.Sprintf("[cyan]Total Traffic:[white] %.1f Mbps\n%s", current, chart)
+	chart, peak := generateBarChart(hist, width, height-1)
+	current := hist[len(hist)-1]
+
+	text := fmt.Sprintf("[cyan]%s:[-] %.2f Mbps  |  [yellow]%s:[-] %.2f Mbps\n%s",
+		T("Текущее"), current, T("Макс"), peak, chart)
 	a.graphWidget.SetText(text)
 }

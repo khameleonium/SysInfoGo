@@ -3,11 +3,11 @@ package network
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/net"
 	"github.com/user/sysinfogo/internal/output"
+	"github.com/user/sysinfogo/internal/wmi"
 )
 
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
@@ -59,23 +59,28 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	return &Info{Interfaces: result, DNSServers: dns}, nil, nil
 }
 
+// collectDNS queries DNS servers natively via WMI Win32_NetworkAdapterConfiguration,
+// avoiding localized/CP866 `ipconfig /all` text parsing.
 func collectDNS(ctx context.Context) []string {
-	cmd := exec.CommandContext(ctx, "ipconfig", "/all")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-
+	recs := wmi.QueryRecordsLive(ctx, "Win32_NetworkAdapterConfiguration", "IPEnabled,DNSServerSearchOrder", "")
+	seen := make(map[string]struct{})
 	var dns []string
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "DNS Servers") || strings.Contains(line, "DNS-сервер") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				addr := strings.TrimSpace(parts[1])
-				if addr != "" {
-					dns = append(dns, addr)
-				}
+	for _, r := range recs {
+		if !strings.EqualFold(r["IPEnabled"], "true") {
+			continue
+		}
+		raw := r["DNSServerSearchOrder"]
+		if raw == "" {
+			continue
+		}
+		for _, addr := range strings.Split(raw, ",") {
+			addr = strings.TrimSpace(addr)
+			if addr == "" {
+				continue
+			}
+			if _, ok := seen[addr]; !ok {
+				seen[addr] = struct{}{}
+				dns = append(dns, addr)
 			}
 		}
 	}

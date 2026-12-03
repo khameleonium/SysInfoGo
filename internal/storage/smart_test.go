@@ -81,3 +81,41 @@ Media and Data Integrity Errors:    0
 		}
 	}
 }
+
+func TestParseSmartOutputSATAMinMaxSuffix(t *testing.T) {
+	raw := `
+SMART overall-health self-assessment result: PASSED
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+194 Temperature_Celsius     0x0022   066   052   000    Old_age   Always       -       34 (Min/Max 18/47)
+  9 Power_On_Hours          0x0032   099   099   000    Old_age   Always       -       1234 (0 12 0)
+`
+	d := &DiskInfo{}
+	parseSmartOutput(raw, d)
+
+	if d.Health != "PASSED" {
+		t.Errorf("Health = %q, want PASSED", d.Health)
+	}
+	if d.TempC != 34 {
+		t.Errorf("TempC = %f, want 34 (must read column 9 RAW_VALUE, not Min/Max suffix)", d.TempC)
+	}
+	if d.PowerOnHrs != 1234 {
+		t.Errorf("PowerOnHrs = %d, want 1234", d.PowerOnHrs)
+	}
+}
+
+func TestCleanDiskDeviceName(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"/dev/nvme0n1p1", "/dev/nvme0n1"},
+		{"/dev/nvme0n1", "/dev/nvme0n1"},
+		{"/dev/mmcblk0p2", "/dev/mmcblk0"},
+		{"/dev/sda1", "/dev/sda"},
+		{"pd0", "pd0"},
+	}
+	for _, tc := range cases {
+		if got := cleanDiskDeviceName(tc.in); got != tc.want {
+			t.Errorf("cleanDiskDeviceName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

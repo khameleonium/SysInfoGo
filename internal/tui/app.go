@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -17,10 +18,12 @@ type App struct {
 	app   *tview.Application
 	pages *tview.Pages
 
+	runCtx           context.Context
 	collectFn        CollectFn
 	interval         time.Duration
 	allProcesses     bool
 	lastData         map[string]any
+	lastWarnings     []output.Warning
 	selectedPID      int32
 	focusRing        []tview.Primitive
 	focusIdx         int
@@ -31,9 +34,9 @@ type App struct {
 
 	// Widgets
 	killModal       *tview.Modal
+	infoModal       *tview.Modal
 	graphWidget     *tview.TextView
 	headerWidget    *tview.TextView
-	summaryWidget   *tview.TextView
 	cpuWidget       *tview.TextView
 	gpuWidget       *tview.TextView
 	memoryWidget    *tview.TextView
@@ -45,9 +48,13 @@ type App struct {
 }
 
 func NewApp(interval time.Duration, allProcesses bool, bgNetHistory bool, collectFn CollectFn) *App {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
 	a := &App{
 		app:          tview.NewApplication(),
 		pages:        tview.NewPages(),
+		runCtx:       context.Background(),
 		collectFn:    collectFn,
 		interval:     interval,
 		allProcesses: allProcesses,
@@ -64,17 +71,47 @@ func NewApp(interval time.Duration, allProcesses bool, bgNetHistory bool, collec
 	return a
 }
 
+func (a *App) context() context.Context {
+	if a.runCtx != nil {
+		return a.runCtx
+	}
+	return context.Background()
+}
+
+func (a *App) syncFocusIdx(p tview.Primitive) {
+	for i, item := range a.focusRing {
+		if item == p {
+			a.focusIdx = i
+			return
+		}
+	}
+}
+
+func (a *App) restoreFocus() {
+	if len(a.focusRing) == 0 {
+		return
+	}
+	if a.focusIdx < 0 || a.focusIdx >= len(a.focusRing) {
+		a.focusIdx = 0
+	}
+	a.app.SetFocus(a.focusRing[a.focusIdx])
+}
+
 func (a *App) Run(parentCtx context.Context) error {
 	ctx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
+	a.runCtx = ctx
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		<-ctx.Done()
 		a.app.Stop()
 	}()
 
+	wg.Add(1)
 	go func() {
-		// Initial fetch
+		defer wg.Done()
 		a.updateData(ctx)
 
 		ticker := time.NewTicker(a.interval)
@@ -89,27 +126,33 @@ func (a *App) Run(parentCtx context.Context) error {
 		}
 	}()
 
-	return a.app.Run()
+	err := a.app.Run()
+	cancel()
+	wg.Wait()
+	return err
 }
 
 func (a *App) updateData(ctx context.Context) {
-	data, _ := a.collectFn(ctx)
+	data, warnings := a.collectFn(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 
-	// All mutation of shared App state (lastData, netHistory, rates) happens on
-	// the tview event-loop goroutine to avoid a data race with the input
-	// handlers and updateGraphWidget.
+	// All mutation of shared App state (lastData, lastWarnings, netHistory,
+	// rates) happens on the tview event-loop goroutine to prevent data races.
 	a.app.QueueUpdateDraw(func() {
 		a.lastData = data
+		a.lastWarnings = warnings
 		a.recordNetHistory(data)
 		a.updateWidgets(data)
 	})
 }
 
 // recordNetHistory fills per-interface speeds and keeps a bounded ring of the
-// last 50 throughput samples per interface. Runs on the event-loop goroutine.
+// last 50 throughput samples. Runs on the event-loop goroutine.
 func (a *App) recordNetHistory(data map[string]any) {
 	nwInfo, ok := data["network"].(*network.Info)
-	if !ok {
+	if !ok || nwInfo == nil {
 		return
 	}
 	metrics.ApplyNetwork(a.rates, nwInfo, time.Now())
@@ -117,6 +160,9 @@ func (a *App) recordNetHistory(data map[string]any) {
 	live := make(map[string]struct{}, len(nwInfo.Interfaces))
 	for _, iface := range nwInfo.Interfaces {
 		live[iface.Name] = struct{}{}
+		if !a.bgNetHistory && iface.Name != a.activeGraphIface {
+			continue
+		}
 		hist := append(a.netHistory[iface.Name], iface.SpeedRecvMbps+iface.SpeedSentMbps)
 		if len(hist) > 50 {
 			hist = hist[1:]
@@ -147,11 +193,14 @@ func (a *App) setupBindings() {
 			case 'p', 'P', 'з', 'З':
 				if !isModalOpen {
 					if time.Since(lastToggle) < 300*time.Millisecond {
-						return event
+						return nil
 					}
 					lastToggle = time.Now()
 					a.allProcesses = !a.allProcesses
-					a.updateWidgets(a.lastData)
+					a.updateFooter()
+					if a.lastData != nil {
+						a.updateWidgets(a.lastData)
+					}
 					return nil
 				}
 			case 'd', 'D', 'в', 'В':
@@ -160,20 +209,39 @@ func (a *App) setupBindings() {
 					return nil
 				}
 			}
-		case tcell.KeyRight, tcell.KeyTab:
-			if !isModalOpen {
+		case tcell.KeyTab:
+			if !isModalOpen && len(a.focusRing) > 0 {
 				a.focusIdx = (a.focusIdx + 1) % len(a.focusRing)
 				a.app.SetFocus(a.focusRing[a.focusIdx])
 				return nil
 			}
-		case tcell.KeyLeft, tcell.KeyBacktab:
-			if !isModalOpen {
+		case tcell.KeyBacktab:
+			if !isModalOpen && len(a.focusRing) > 0 {
 				a.focusIdx = (a.focusIdx - 1 + len(a.focusRing)) % len(a.focusRing)
 				a.app.SetFocus(a.focusRing[a.focusIdx])
 				return nil
 			}
+		case tcell.KeyRight:
+			if !isModalOpen && len(a.focusRing) > 0 {
+				if _, isTable := a.app.GetFocus().(*tview.Table); !isTable {
+					a.focusIdx = (a.focusIdx + 1) % len(a.focusRing)
+					a.app.SetFocus(a.focusRing[a.focusIdx])
+					return nil
+				}
+			}
+		case tcell.KeyLeft:
+			if !isModalOpen && len(a.focusRing) > 0 {
+				if _, isTable := a.app.GetFocus().(*tview.Table); !isTable {
+					a.focusIdx = (a.focusIdx - 1 + len(a.focusRing)) % len(a.focusRing)
+					a.app.SetFocus(a.focusRing[a.focusIdx])
+					return nil
+				}
+			}
 		case tcell.KeyEscape:
-			// can be used to close modals if any
+			if !isModalOpen {
+				a.app.Stop()
+				return nil
+			}
 		}
 		return event
 	})

@@ -8,6 +8,7 @@
 package metrics
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -70,6 +71,21 @@ func (t *Tracker) Forget(keep map[string]struct{}) {
 	for k := range t.prev {
 		if _, ok := keep[k]; !ok {
 			delete(t.prev, k)
+		}
+	}
+}
+
+// ForgetPrefix drops keys starting with prefix that are not present in keep,
+// allowing independent subsystems (e.g. "net:" and "disk:") to share a Tracker
+// without wiping each other's samples.
+func (t *Tracker) ForgetPrefix(prefix string, keep map[string]struct{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k := range t.prev {
+		if strings.HasPrefix(k, prefix) {
+			if _, ok := keep[k]; !ok {
+				delete(t.prev, k)
+			}
 		}
 	}
 }

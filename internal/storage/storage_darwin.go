@@ -11,6 +11,12 @@ import (
 	"github.com/user/sysinfogo/internal/output"
 )
 
+type macStorageVolume struct {
+	disk       DiskInfo
+	mountPoint string
+	bsdName    string
+}
+
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	var warns []output.Warning
 
@@ -19,93 +25,126 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		return nil, warns, fmt.Errorf("disk partitions: %w", err)
 	}
 
-	physDisks := queryMacPhysDisks(ctx)
+	usageByMount := make(map[string]PartitionInfo, len(parts))
+	partByDev := make(map[string]PartitionInfo, len(parts))
+	for _, p := range parts {
+		if !strings.HasPrefix(p.Device, "/dev/") {
+			continue
+		}
+		usage, uErr := disk.UsageWithContext(ctx, p.Mountpoint)
+		if uErr != nil {
+			continue
+		}
+		pi := PartitionInfo{
+			Name:       p.Device,
+			MountPoint: p.Mountpoint,
+			FSType:     p.Fstype,
+			TotalGB:    float64(usage.Total) / (1024 * 1024 * 1024),
+			FreeGB:     float64(usage.Free) / (1024 * 1024 * 1024),
+			UsedPct:    usage.UsedPercent,
+		}
+		usageByMount[p.Mountpoint] = pi
+		partByDev[p.Device] = pi
+	}
+
+	volumes := queryMacPhysDisks(ctx)
 
 	var disks []DiskInfo
-	for _, pd := range physDisks {
-		d := pd
+	for _, vol := range volumes {
+		d := vol.disk
 
-		for _, p := range parts {
-			if !strings.HasPrefix(p.Device, "/dev/") {
-				continue
+		// Attach only the partition that actually belongs to this volume.
+		if vol.mountPoint != "" {
+			if pi, ok := usageByMount[vol.mountPoint]; ok {
+				d.Partitions = append(d.Partitions, pi)
 			}
-			usage, err := disk.UsageWithContext(ctx, p.Mountpoint)
-			if err != nil {
-				continue
+		} else if vol.bsdName != "" {
+			devPath := "/dev/" + strings.TrimPrefix(vol.bsdName, "/dev/")
+			if pi, ok := partByDev[devPath]; ok {
+				d.Partitions = append(d.Partitions, pi)
 			}
-			part := PartitionInfo{
-				Name:       p.Device,
-				MountPoint: p.Mountpoint,
-				FSType:     p.Fstype,
-				TotalGB:    float64(usage.Total) / (1024 * 1024 * 1024),
-				FreeGB:     float64(usage.Free) / (1024 * 1024 * 1024),
-				UsedPct:    usage.UsedPercent,
-			}
-			d.Partitions = append(d.Partitions, part)
+		}
+
+		if d.DeviceName == "" && vol.bsdName != "" {
+			d.DeviceName = "/dev/" + strings.TrimPrefix(vol.bsdName, "/dev/")
 		}
 		if d.SizeGB == 0 && len(d.Partitions) > 0 {
 			d.SizeGB = d.Partitions[0].TotalGB
 		}
 
-		if len(d.Partitions) > 0 {
-			collectSmartDarwin(ctx, d.Partitions[0].Name, &d)
+		target := d.DeviceName
+		if target == "" && len(d.Partitions) > 0 {
+			target = d.Partitions[0].Name
+		}
+		if target != "" {
+			collectSmartDarwin(ctx, target, &d)
 		}
 		disks = append(disks, d)
 	}
 
 	if len(disks) == 0 {
 		for _, p := range parts {
-			if !strings.HasPrefix(p.Device, "/dev/") {
+			pi, ok := usageByMount[p.Mountpoint]
+			if !ok {
 				continue
 			}
-			usage, err := disk.UsageWithContext(ctx, p.Mountpoint)
-			if err != nil {
-				continue
-			}
-			d := DiskInfo{
-				Model:  p.Device,
-				SizeGB: float64(usage.Total) / (1024 * 1024 * 1024),
-				Partitions: []PartitionInfo{{
-					Name:       p.Device,
-					MountPoint: p.Mountpoint,
-					FSType:     p.Fstype,
-					TotalGB:    float64(usage.Total) / (1024 * 1024 * 1024),
-					FreeGB:     float64(usage.Free) / (1024 * 1024 * 1024),
-					UsedPct:    usage.UsedPercent,
-				}},
-			}
-			disks = append(disks, d)
+			disks = append(disks, DiskInfo{
+				DeviceName: p.Device,
+				Model:      p.Device,
+				SizeGB:     pi.TotalGB,
+				Partitions: []PartitionInfo{pi},
+			})
 		}
 	}
 
 	return &Info{Disks: disks}, warns, nil
 }
 
-func queryMacPhysDisks(ctx context.Context) []DiskInfo {
-	smartCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+func leadingSpaces(s string) int {
+	n := 0
+	for _, r := range s {
+		if r == ' ' {
+			n++
+		} else if r == '\t' {
+			n += 4
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func queryMacPhysDisks(ctx context.Context) []macStorageVolume {
+	spCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(smartCtx, "system_profiler", "SPStorageDataType")
+	cmd := exec.CommandContext(spCtx, "system_profiler", "SPStorageDataType")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
 
-	var disks []DiskInfo
-	var cur *DiskInfo
+	var volumes []macStorageVolume
+	var cur *macStorageVolume
 	lines := strings.Split(string(out), "\n")
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if trimmed == "" || trimmed == "Storage:" {
 			continue
 		}
 
-		if !strings.HasPrefix(trimmed, " ") {
+		// Measure indentation on the raw line BEFORE TrimSpace.
+		// In SPStorageDataType, top-level volume headers sit at 4 spaces
+		// ("    Macintosh HD:") while properties sit at 6+ spaces.
+		indent := leadingSpaces(line)
+		if indent <= 4 && strings.HasSuffix(trimmed, ":") {
 			if cur != nil {
-				disks = append(disks, *cur)
+				volumes = append(volumes, *cur)
 			}
-			cur = &DiskInfo{Model: trimString(trimmed, ":")}
+			cur = &macStorageVolume{
+				disk: DiskInfo{Model: strings.TrimSuffix(trimmed, ":")},
+			}
 			continue
 		}
 
@@ -113,39 +152,54 @@ func queryMacPhysDisks(ctx context.Context) []DiskInfo {
 			continue
 		}
 
-		if strings.Contains(trimmed, "Size:") {
-			var sizeGB float64
-			fmt.Sscanf(trimmed, "Size: %f GB", &sizeGB)
-			cur.SizeGB = sizeGB
-		}
-		if strings.Contains(trimmed, "Medium Type:") {
-			mt := trimString(trimmed, "Medium Type:")
-			// Normalise only the value macOS actually reported; do not guess HDD.
-			if strings.Contains(strings.ToUpper(mt), "SOLID") {
-				mt = "SSD"
-			} else if strings.Contains(strings.ToUpper(mt), "ROTATIONAL") {
-				mt = "HDD"
+		switch {
+		case strings.HasPrefix(trimmed, "Mount Point:"):
+			cur.mountPoint = trimString(trimmed, "Mount Point:")
+		case strings.HasPrefix(trimmed, "BSD Name:"):
+			cur.bsdName = trimString(trimmed, "BSD Name:")
+		case strings.HasPrefix(trimmed, "Capacity:") || strings.HasPrefix(trimmed, "Size:"):
+			var sizeVal float64
+			var unit string
+			after := trimString(trimmed, ":")
+			if _, err := fmt.Sscanf(after, "%f %s", &sizeVal, &unit); err == nil && sizeVal > 0 {
+				switch strings.ToUpper(unit) {
+				case "TB":
+					cur.disk.SizeGB = sizeVal * 1024
+				case "GB":
+					cur.disk.SizeGB = sizeVal
+				case "MB":
+					cur.disk.SizeGB = sizeVal / 1024
+				}
 			}
-			cur.MediaType = mt
-		}
-		if strings.Contains(trimmed, "Device Name:") {
-			cur.Serial = trimString(trimmed, "Device Name:")
-		}
-		if strings.Contains(trimmed, "S.M.A.R.T. Status:") {
-			smart := trimString(trimmed, "S.M.A.R.T. Status:")
-			if strings.Contains(strings.ToUpper(smart), "VERIFIED") || strings.Contains(strings.ToUpper(smart), "OK") {
-				cur.Health = "OK"
+		case strings.HasPrefix(trimmed, "Medium Type:"):
+			mt := trimString(trimmed, "Medium Type:")
+			upper := strings.ToUpper(mt)
+			if strings.Contains(upper, "SOLID") || strings.Contains(upper, "SSD") {
+				cur.disk.MediaType = "SSD"
+			} else if strings.Contains(upper, "ROTATIONAL") || strings.Contains(upper, "HDD") {
+				cur.disk.MediaType = "HDD"
 			} else {
-				cur.Health = "WARNING"
+				cur.disk.MediaType = mt
+			}
+		case strings.HasPrefix(trimmed, "Protocol:"):
+			cur.disk.Interface = trimString(trimmed, "Protocol:")
+		case strings.HasPrefix(trimmed, "Device Name:"):
+			if devModel := trimString(trimmed, "Device Name:"); devModel != "" {
+				cur.disk.Model = devModel
+			}
+		case strings.HasPrefix(trimmed, "S.M.A.R.T. Status:"):
+			smart := trimString(trimmed, "S.M.A.R.T. Status:")
+			if smart != "" {
+				cur.disk.Health = smart // verbatim OS verdict
 			}
 		}
 	}
 
 	if cur != nil {
-		disks = append(disks, *cur)
+		volumes = append(volumes, *cur)
 	}
 
-	return disks
+	return volumes
 }
 
 func trimString(s, prefix string) string {
@@ -157,14 +211,9 @@ func trimString(s, prefix string) string {
 }
 
 func collectSmartDarwin(ctx context.Context, device string, d *DiskInfo) []output.Warning {
-	smartCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	smartCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	out, _, err := ExecSmartctl(smartCtx, "-A", device)
-	if err != nil {
-		return nil
-	}
-
-	parseSmartOutput(string(out), d)
+	collectSmartCached(smartCtx, device, d)
 	return nil
 }

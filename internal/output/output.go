@@ -3,6 +3,7 @@ package output
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"golang.org/x/term"
 )
@@ -32,7 +33,7 @@ func IsTTY() bool {
 }
 
 func FormatMB(mb float64, unit string) string {
-	switch unit {
+	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "mb":
 		return fmt.Sprintf("%.0f MB", mb)
 	case "gb":
@@ -61,11 +62,14 @@ func FormatBytes(bytes uint64) string {
 
 // Truncate shortens s to at most maxLen runes, appending an ellipsis when cut.
 func Truncate(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	r := []rune(s)
 	if len(r) <= maxLen {
 		return s
 	}
-	if maxLen <= 1 {
+	if maxLen == 1 {
 		return "…"
 	}
 	return string(r[:maxLen-1]) + "…"

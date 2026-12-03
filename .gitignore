@@ -2,9 +2,9 @@
 /dist/
 /Releases/
 /bin/
-sysinfogo
-sysinfogo.exe
-sysinfogo_*
+/sysinfogo
+/sysinfogo.exe
+/sysinfogo_*
 *.exe
 
 # Runtime / local

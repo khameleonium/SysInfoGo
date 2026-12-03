@@ -25,22 +25,27 @@ func (a *App) showSmartData(deviceName, model string) {
 		SetWordWrap(true)
 
 	tv.SetBorder(true).
-		SetTitle(fmt.Sprintf(" SMART: %s ", model)).
+		SetTitle(fmt.Sprintf(" SMART: %s ", tview.Escape(model))).
 		SetTitleColor(tcell.ColorGreen)
+	tv.SetText("[yellow]" + T("Загрузка…") + "[-]")
+
+	modalCtx, cancelModal := context.WithTimeout(a.context(), 8*time.Second)
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		report := storage.GetSmartReportForDevice(ctx, deviceName)
-
-		select {
-		case <-ctx.Done():
+		defer cancelModal()
+		report := storage.GetSmartReportForDevice(modalCtx, deviceName)
+		if modalCtx.Err() == context.DeadlineExceeded {
+			a.app.QueueUpdateDraw(func() {
+				tv.SetText("[red]Превышено время ожидания smartctl (8с).[-]")
+			})
 			return
-		default:
 		}
+		if modalCtx.Err() != nil {
+			return
+		}
+		escaped := tview.Escape(report)
 		a.app.QueueUpdateDraw(func() {
-			tv.SetText(report)
+			tv.SetText(escaped)
 		})
 	}()
 
@@ -58,6 +63,7 @@ func (a *App) showSmartData(deviceName, model string) {
 
 	flex.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() == tcell.KeyEscape || event.Key() == tcell.KeyEnter {
+			cancelModal()
 			a.pages.RemovePage("smart_modal")
 			a.app.SetFocus(a.storageWidget)
 			return nil
@@ -81,30 +87,30 @@ func (a *App) showDisplaysData() {
 		SetTitle(fmt.Sprintf(" %s ", T("Подключенные Дисплеи и Мониторы"))).
 		SetTitleColor(tcell.ColorGreen)
 
-	var txt string
+	var txt strings.Builder
 	if a.lastData != nil {
-		if gInfo, ok := a.lastData["gpu"].(*gpu.Info); ok && len(gInfo.Displays) > 0 {
+		if gInfo, ok := a.lastData["gpu"].(*gpu.Info); ok && gInfo != nil && len(gInfo.Displays) > 0 {
 			for i, d := range gInfo.Displays {
-				tag := "[green]Физический[white]"
+				tag := "[green]" + T("Физический") + "[-]"
 				if d.IsVirtual {
-					tag = "[yellow]Виртуальный/Софтверный[white]"
+					tag = "[yellow]" + T("Виртуальный/Софтверный") + "[-]"
 				}
 				resStr := d.Resolution
 				if d.RefreshRate > 0 {
 					resStr += fmt.Sprintf(" @ %dHz", d.RefreshRate)
 				}
-				txt += fmt.Sprintf("[yellow]%d. %s[white]\n", i+1, d.Name)
+				fmt.Fprintf(&txt, "[yellow]%d. %s[-]\n", i+1, tview.Escape(d.Name))
 				if resStr != "" {
-					txt += fmt.Sprintf("   Разрешение: %s\n", resStr)
+					fmt.Fprintf(&txt, "   %s: %s\n", T("Разрешение"), tview.Escape(resStr))
 				}
-				txt += fmt.Sprintf("   Тип: %s\n\n", tag)
+				fmt.Fprintf(&txt, "   %s: %s\n\n", T("Тип"), tag)
 			}
 		}
 	}
-	if txt == "" {
-		txt = "Информация о дисплеях отсутствует."
+	if txt.Len() == 0 {
+		txt.WriteString("Информация о дисплеях отсутствует.")
 	}
-	tv.SetText(txt)
+	tv.SetText(txt.String())
 
 	flex := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(tv, 0, 1, true).
@@ -132,6 +138,8 @@ func (a *App) showDisplaysData() {
 }
 
 func (a *App) showDiagnosticModal() {
+	T := locale.T
+
 	tv := tview.NewTextView().
 		SetDynamicColors(true).
 		SetScrollable(true).
@@ -139,39 +147,44 @@ func (a *App) showDiagnosticModal() {
 		SetWordWrap(true)
 
 	tv.SetBorder(true).
-		SetTitle(" Диагностика подсистем и датчиков ").
+		SetTitle(" " + T("Диагностика системы и сенсоров") + " ").
 		SetTitleColor(tcell.ColorYellow)
 
-	tv.SetText("[yellow]Идёт сканирование оборудования, прав и датчиков...[white]")
+	tv.SetText("[yellow]" + T("Сканирование…") + "[-]")
+
+	modalCtx, cancelModal := context.WithTimeout(a.context(), 15*time.Second)
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		diagResult := diagnostic.Run(ctx)
-		formatter := render.NewTextFormatter(false, false, "GB", false)
-		reportTxt := formatter.FormatDiagnostic(diagResult)
-
-		// Convert terminal color codes to tview tags
-		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[32m", "[green]")
-		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[33m", "[yellow]")
-		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[31m", "[red]")
-		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[1m", "[::b]")
-		reportTxt = strings.ReplaceAll(reportTxt, "\x1b[0m", "[white]")
-
-		select {
-		case <-ctx.Done():
+		defer cancelModal()
+		diagResult := diagnostic.Run(modalCtx)
+		if modalCtx.Err() == context.DeadlineExceeded {
+			a.app.QueueUpdateDraw(func() {
+				tv.SetText("[red]Превышено время ожидания диагностики (15с).[-]")
+			})
 			return
-		default:
 		}
+		if modalCtx.Err() != nil {
+			return
+		}
+
+		// Render plain text (no ANSI escapes), escape brackets for tview, then
+		// highlight known status badges cleanly with tview tags.
+		formatter := render.NewTextFormatter(false, false, "auto", false)
+		plain := tview.Escape(formatter.FormatDiagnostic(diagResult))
+		plain = strings.ReplaceAll(plain, tview.Escape("[ OK ]"), "[green]"+tview.Escape("[ OK ]")+"[-]")
+		warnBadge := "[" + T("ВНИМАНИЕ") + "]"
+		failBadge := "[" + T("ОШИБКА") + "]"
+		plain = strings.ReplaceAll(plain, tview.Escape(warnBadge), "[yellow]"+tview.Escape(warnBadge)+"[-]")
+		plain = strings.ReplaceAll(plain, tview.Escape(failBadge), "[red]"+tview.Escape(failBadge)+"[-]")
+
 		a.app.QueueUpdateDraw(func() {
-			tv.SetText(reportTxt)
+			tv.SetText(plain)
 		})
 	}()
 
 	flex := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(tv, 0, 1, true).
-		AddItem(tview.NewTextView().SetText(" Esc / Enter - Закрыть").SetTextAlign(tview.AlignCenter).SetTextColor(tcell.ColorYellow), 1, 1, false)
+		AddItem(tview.NewTextView().SetText(" Esc / Enter - "+T("Закрыть")).SetTextAlign(tview.AlignCenter).SetTextColor(tcell.ColorYellow), 1, 1, false)
 
 	popup := tview.NewFlex().
 		AddItem(nil, 0, 1, false).
@@ -183,8 +196,9 @@ func (a *App) showDiagnosticModal() {
 
 	flex.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() == tcell.KeyEscape || event.Key() == tcell.KeyEnter {
+			cancelModal()
 			a.pages.RemovePage("diagnostic_modal")
-			a.app.SetFocus(a.summaryWidget)
+			a.restoreFocus()
 			return nil
 		}
 		return event

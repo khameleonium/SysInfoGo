@@ -8,51 +8,53 @@ import (
 
 type Config struct {
 	WebPort                  string `json:"web_port"`
-	Language                 string `json:"language"`
 	WatchInterval            int    `json:"watch_interval"`
 	Units                    string `json:"units"`
 	NoColor                  bool   `json:"no_color"`
-	ProcessesSortBy          string `json:"processes_sort_by"`
 	BackgroundNetworkHistory bool   `json:"background_network_history"`
 }
 
-func loadConfig() *Config {
-	// Default values
-	cfg := &Config{
+func defaultConfig() *Config {
+	return &Config{
 		WebPort:                  "8080",
-		Language:                 "ru",
 		WatchInterval:            2,
 		Units:                    "auto",
 		NoColor:                  false,
-		ProcessesSortBy:          "cpu",
 		BackgroundNetworkHistory: false,
 	}
+}
 
-	exePath, err := os.Executable()
-	if err != nil {
-		return cfg
+// loadConfig loads optional sysinfogo_config.json, checking the current working
+// directory first and then the directory containing the executable.
+func loadConfig() (*Config, error) {
+	cfg := defaultConfig()
+
+	candidates := []string{"sysinfogo_config.json"}
+	if exePath, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), "sysinfogo_config.json"))
 	}
 
-	configPath := filepath.Join(filepath.Dir(exePath), "sysinfogo_config.json")
-	data, err := os.ReadFile(configPath)
-	if err == nil {
-		_ = json.Unmarshal(data, cfg)
+	var lastErr error
+	for _, configPath := range candidates {
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				lastErr = err
+			}
+			continue
+		}
+		if err := json.Unmarshal(data, cfg); err != nil {
+			lastErr = err
+			continue
+		}
+		return cfg, nil
 	}
 
-	return cfg
+	return cfg, lastErr
 }
 
 func SaveDefaultConfig(path string) error {
-	cfg := &Config{
-		WebPort:                  "8080",
-		Language:                 "ru",
-		WatchInterval:            2,
-		Units:                    "auto",
-		NoColor:                  false,
-		ProcessesSortBy:          "cpu",
-		BackgroundNetworkHistory: false,
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(defaultConfig(), "", "  ")
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/user/sysinfogo/internal/output"
 )
@@ -11,7 +12,9 @@ import (
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	info := &Info{}
 
-	cmd := exec.CommandContext(ctx, "system_profiler", "SPHardwareDataType")
+	spCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(spCtx, "system_profiler", "SPHardwareDataType")
 	out, err := cmd.Output()
 	if err != nil {
 		return info, nil, nil
@@ -31,6 +34,7 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
+	info.Manufacturer = "Apple"
 	info.Vendor = "Apple"
 	info.BiosVendor = "Apple"
 

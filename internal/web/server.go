@@ -2,13 +2,17 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"embed"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"runtime"
@@ -23,6 +27,7 @@ import (
 	"github.com/user/sysinfogo/internal/metrics"
 	"github.com/user/sysinfogo/internal/network"
 	"github.com/user/sysinfogo/internal/output"
+	"github.com/user/sysinfogo/internal/power"
 	"github.com/user/sysinfogo/internal/processes"
 	"github.com/user/sysinfogo/internal/render"
 	"github.com/user/sysinfogo/internal/storage"
@@ -46,24 +51,49 @@ type Server struct {
 	dataMutex sync.RWMutex
 	lastData  map[string]any
 	rates     *metrics.Tracker
+	csrfToken string
 
-	diagMu   sync.Mutex
-	lastDiag time.Time
+	diagMu       sync.Mutex
+	diagInFlight bool
+	lastDiag     time.Time
+
+	powerMu       sync.Mutex
+	powerInFlight bool
+	lastPower     time.Time
+
+	smartSem chan struct{}
+}
+
+func generateCSRFToken() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func NewServer(host, port string, isAdmin bool, collect func(ctx context.Context) (map[string]any, []output.Warning)) *Server {
 	return &Server{
-		host:    host,
-		port:    port,
-		isAdmin: isAdmin,
-		collect: collect,
-		rates:   metrics.NewTracker(),
+		host:      host,
+		port:      port,
+		isAdmin:   isAdmin,
+		collect:   collect,
+		rates:     metrics.NewTracker(),
+		csrfToken: generateCSRFToken(),
+		smartSem:  make(chan struct{}, 2),
 	}
 }
 
 func (s *Server) Start(ctx context.Context, interval time.Duration) error {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
 	s.interval = interval
-	go s.collectorLoop(ctx, interval)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	go s.collectorLoop(runCtx, interval)
 
 	mux := http.NewServeMux()
 
@@ -81,52 +111,58 @@ func (s *Server) Start(ctx context.Context, interval time.Duration) error {
 	mux.HandleFunc("/api/export/csv", s.handleExportCSV)
 	mux.HandleFunc("/api/export/html", s.handleExportHTML)
 	mux.HandleFunc("/api/diagnostic", s.handleDiagnostic)
+	mux.HandleFunc("/api/power", s.handlePower)
 
-	bindAddr := s.host + ":" + s.port
-	if s.host == "" {
-		bindAddr = ":" + s.port
+	bindHost := s.host
+	if bindHost == "" {
+		bindHost = "0.0.0.0"
 	}
+	bindAddr := net.JoinHostPort(bindHost, s.port)
 
 	// HTTP server timeouts guard against Slowloris and goroutine leaks.
 	server := &http.Server{
-		Addr:           bindAddr,
-		Handler:        securityHeaders(mux),
-		ReadTimeout:    10 * time.Second,
-		WriteTimeout:   30 * time.Second,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 1 << 20, // 1 MB
+		Addr:              bindAddr,
+		Handler:           s.securityMiddleware(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MB
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		<-runCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		server.Shutdown(shutdownCtx)
+		_ = server.Shutdown(shutdownCtx) // best-effort graceful drain
 	}()
 
 	displayHost := s.host
 	if displayHost == "0.0.0.0" || displayHost == "" {
 		displayHost = "localhost"
 	}
-	fmt.Printf("Web Dashboard is running at http://%s:%s\n", displayHost, s.port)
-	if s.host == "127.0.0.1" {
+	fmt.Printf("Web Dashboard is running at http://%s\n", net.JoinHostPort(displayHost, s.port))
+	if isLoopbackHost(s.host) {
 		fmt.Println("(Режим: Чисто локальный доступ / Localhost only)")
 	}
-	// Fix 2: Warn about network exposure when binding to all interfaces.
-	if s.host == "0.0.0.0" || s.host == "" {
+	if s.host == "0.0.0.0" || s.host == "" || s.host == "::" {
 		fmt.Println("⚠️  Внимание: Web Dashboard доступен из сети.")
 		fmt.Println("   Завершение процессов ограничено только локальным доступом.")
 	}
 	fmt.Println("Press Ctrl+C to stop.")
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	err = server.ListenAndServe()
+	cancelRun()
+	<-shutdownDone
+	if err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
 }
 
 func (s *Server) collectorLoop(ctx context.Context, interval time.Duration) {
-	// Initial collection
 	s.updateData(ctx)
 
 	ticker := time.NewTicker(interval)
@@ -143,7 +179,11 @@ func (s *Server) collectorLoop(ctx context.Context, interval time.Duration) {
 }
 
 func (s *Server) updateData(ctx context.Context) {
-	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+	timeout := 5 * time.Second
+	if s.interval > timeout {
+		timeout = s.interval
+	}
+	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	data, warnings := s.collect(ctxTimeout)
@@ -165,36 +205,94 @@ func (s *Server) updateData(ctx context.Context) {
 	s.dataMutex.Unlock()
 }
 
-// securityHeaders adds a restrictive CSP (the dashboard is fully self-contained)
-// and a few standard hardening headers.
-func securityHeaders(next http.Handler) http.Handler {
-	const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+func isLoopbackHost(h string) bool {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func hostWithoutPort(hostport string) string {
+	h, _, err := net.SplitHostPort(hostport)
+	if err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(hostport, "[]")
+}
+
+// securityMiddleware adds restrictive security headers (including clickjacking
+// and DNS-rebinding defenses) and disables caching on API routes.
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	localOnly := isLoopbackHost(s.host)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Guard against DNS rebinding when bound locally: only accept loopback
+		// Host headers.
+		if localOnly && !isLoopbackHost(hostWithoutPort(r.Host)) {
+			http.Error(w, "Invalid Host header", http.StatusForbidden)
+			return
+		}
+
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+func requireGET(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
 	s.dataMutex.RLock()
 	data := s.lastData
 	s.dataMutex.RUnlock()
 
 	if data == nil {
-		http.Error(w, "Data not ready", http.StatusServiceUnavailable)
+		http.Error(w, "Данные ещё собираются, повторите запрос", http.StatusServiceUnavailable)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(data)
+	// Copy top-level map so we can attach per-request capability flags without
+	// mutating shared s.lastData or exposing the CSRF token to remote clients.
+	resp := make(map[string]any, len(data)+2)
+	for k, v := range data {
+		resp[k] = v
+	}
+	if isLocalRequest(r) && isLoopbackHost(hostWithoutPort(r.Host)) {
+		resp["can_kill"] = true
+		resp["csrf_token"] = s.csrfToken
+	} else {
+		resp["can_kill"] = false
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleLocale(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(locale.GetDictionary())
+	if !requireGET(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(locale.GetDictionary())
 }
 
 func (s *Server) getAggrData() *output.AggregatedData {
@@ -228,67 +326,90 @@ func (s *Server) getAggrData() *output.AggregatedData {
 }
 
 func (s *Server) handleExportTXT(w http.ResponseWriter, r *http.Request) {
-	aggr := s.getAggrData()
-	if aggr == nil {
-		http.Error(w, "Data not ready", http.StatusServiceUnavailable)
+	if !requireGET(w, r) {
 		return
 	}
-	formatter := render.NewTextFormatter(false, true, "auto", true) // verbose=false, noColor=true, allProcesses=true
+	aggr := s.getAggrData()
+	if aggr == nil {
+		http.Error(w, "Данные ещё не готовы", http.StatusServiceUnavailable)
+		return
+	}
+	// useColor=false, verbose=false, units="auto", allProcesses=true
+	formatter := render.NewTextFormatter(false, false, "auto", true)
 	txt := formatter.Format(aggr)
 
 	w.Header().Set("Content-Disposition", "attachment; filename=sysinfo_report.txt")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte(txt))
+	_, _ = w.Write([]byte(txt))
 }
 
-// Fix 13: Use encoding/csv.Writer for proper CSV escaping of special characters.
+// sanitizeCSVCell guards against spreadsheet formula injection (DDE/CSV
+// injection) when opening exported CSV files in Excel or LibreOffice.
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
 	aggr := s.getAggrData()
 	if aggr == nil {
-		http.Error(w, "Data not ready", http.StatusServiceUnavailable)
+		http.Error(w, "Данные ещё не готовы", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Disposition", "attachment; filename=sysinfo_processes.csv")
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 
-	csvWriter := csv.NewWriter(w)
-	defer csvWriter.Flush()
+	// UTF-8 BOM ensures Windows Excel decodes Cyrillic names properly.
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
 
-	csvWriter.Write([]string{"PID", "Name", "CPU_Pct", "Mem_Pct", "User"})
+	csvWriter := csv.NewWriter(w)
+	_ = csvWriter.Write([]string{"PID", "Name", "CPU_Pct", "Mem_Pct", "User"})
 
 	if proc, ok := aggr.Sections["processes"].(*processes.Info); ok {
 		for _, p := range proc.Processes {
-			csvWriter.Write([]string{
+			_ = csvWriter.Write([]string{
 				strconv.Itoa(int(p.PID)),
-				p.Name,
+				sanitizeCSVCell(p.Name),
 				fmt.Sprintf("%.1f", p.CPU),
 				fmt.Sprintf("%.1f", p.Memory),
-				p.User,
+				sanitizeCSVCell(p.User),
 			})
 		}
 	}
+	csvWriter.Flush()
 }
 
-// Fix 10: Generate HTML in memory buffer instead of a temp file to avoid TOCTOU and parallel request issues.
 func (s *Server) handleExportHTML(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
 	aggr := s.getAggrData()
 	if aggr == nil {
-		http.Error(w, "Data not ready", http.StatusServiceUnavailable)
+		http.Error(w, "Данные ещё не готовы", http.StatusServiceUnavailable)
 		return
 	}
 
 	content, err := GenerateHTMLBytes(aggr.Sections)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Ошибка генерации HTML-отчёта", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Disposition", "attachment; filename=sysinfo_report.html")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(content)
+	_, _ = w.Write(content)
 }
 
-// isLocalRequest checks if the HTTP request originates from localhost.
+// isLocalRequest checks if the HTTP request originates from loopback.
 func isLocalRequest(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -301,31 +422,60 @@ func isLocalRequest(r *http.Request) bool {
 	return ip.IsLoopback()
 }
 
-// Fix 2: Restrict process kill to localhost-only access.
+// validSameOrigin checks Fetch Metadata / Origin headers to block cross-site
+// requests from malicious webpages targeting localhost.
+func validSameOrigin(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleProcessKill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "Метод не поддерживается", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Security: only allow process termination from localhost.
-	if !isLocalRequest(r) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+
+	// Security: restrict to loopback TCP + loopback Host (blocks DNS rebinding)
+	// + same-origin metadata + per-session CSRF token header.
+	if !isLocalRequest(r) || !isLoopbackHost(hostWithoutPort(r.Host)) {
 		http.Error(w, "Завершение процессов доступно только с локальной машины", http.StatusForbidden)
+		return
+	}
+	if !validSameOrigin(r) {
+		http.Error(w, "Запрос отклонён политикой безопасности (Origin)", http.StatusForbidden)
+		return
+	}
+	tok := r.Header.Get("X-SysInfoGo-CSRF")
+	if len(tok) == 0 || subtle.ConstantTimeCompare([]byte(tok), []byte(s.csrfToken)) != 1 {
+		http.Error(w, "Недействительный CSRF-токен", http.StatusForbidden)
 		return
 	}
 
 	pidStr := r.URL.Query().Get("pid")
 	if pidStr == "" {
-		http.Error(w, "pid is required", http.StatusBadRequest)
+		http.Error(w, "Не указан PID процесса", http.StatusBadRequest)
 		return
 	}
 	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
-		http.Error(w, "invalid pid", http.StatusBadRequest)
+	if err != nil || pid <= 0 {
+		http.Error(w, "Некорректный PID процесса", http.StatusBadRequest)
 		return
 	}
 	if pid == os.Getpid() {
-		http.Error(w, "Cannot kill sysinfogo process", http.StatusForbidden)
+		http.Error(w, "Нельзя завершить сам процесс SysInfoGo", http.StatusForbidden)
 		return
 	}
 	p, err := os.FindProcess(pid)
@@ -333,53 +483,143 @@ func (s *Server) handleProcessKill(w http.ResponseWriter, r *http.Request) {
 		err = p.Kill()
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Не удалось завершить процесс (возможно, недостаточно прав или процесс уже завершён)", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"ok"}`))
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
-// Fix 1: Validate device parameter to prevent command injection.
+// isKnownDiskDevice validates that device matches an actual non-RAM disk
+// currently discovered by SysInfoGo, preventing arbitrary /dev/* probing.
+func (s *Server) isKnownDiskDevice(device string) bool {
+	s.dataMutex.RLock()
+	data := s.lastData
+	s.dataMutex.RUnlock()
+	if data == nil {
+		return false
+	}
+	st, ok := data["storage"].(*storage.Info)
+	if !ok || st == nil {
+		return false
+	}
+	norm := strings.TrimPrefix(device, "/dev/")
+	for _, d := range st.Disks {
+		if d.IsRAMDisk || d.DeviceName == "" {
+			continue
+		}
+		if d.DeviceName == device || strings.TrimPrefix(d.DeviceName, "/dev/") == norm {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleSmart(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
 	device := r.URL.Query().Get("device")
 	if device == "" {
-		http.Error(w, "device is required", http.StatusBadRequest)
+		http.Error(w, "Не указано устройство (device)", http.StatusBadRequest)
 		return
 	}
 
-	// Security: only allow safe device names; reject anything path-like.
 	if len(device) > 128 || strings.Contains(device, "..") || !safeDeviceRegex.MatchString(device) {
-		http.Error(w, "invalid device name", http.StatusBadRequest)
+		http.Error(w, "Некорректное имя устройства", http.StatusBadRequest)
+		return
+	}
+	if !s.isKnownDiskDevice(device) {
+		http.Error(w, "Устройство не найдено в списке обнаруженных накопителей", http.StatusNotFound)
+		return
+	}
+
+	select {
+	case s.smartSem <- struct{}{}:
+		defer func() { <-s.smartSem }()
+	default:
+		http.Error(w, "Слишком много одновременных запросов SMART, повторите позже", http.StatusTooManyRequests)
 		return
 	}
 
 	report := storage.GetSmartReportForDevice(r.Context(), device)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte(report))
+	_, _ = w.Write([]byte(report))
 }
 
-// handleDiagnostic runs the full sensor/permission scan. It is expensive, so it
-// is throttled to once every 3 seconds regardless of caller.
+// handleDiagnostic runs the full sensor/permission scan, serialised and
+// throttled so concurrent callers cannot stack heavy WMI/smartctl scans.
 func (s *Server) handleDiagnostic(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
 	s.diagMu.Lock()
-	tooSoon := time.Since(s.lastDiag) < 3*time.Second
-	if !tooSoon {
-		s.lastDiag = time.Now()
+	if s.diagInFlight || time.Since(s.lastDiag) < 3*time.Second {
+		s.diagMu.Unlock()
+		http.Error(w, "Диагностика уже выполняется или запускалась недавно — повторите через пару секунд", http.StatusTooManyRequests)
+		return
 	}
+	s.diagInFlight = true
 	s.diagMu.Unlock()
-	if tooSoon {
-		http.Error(w, "diagnostic is throttled, retry shortly", http.StatusTooManyRequests)
-		return
-	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(diagnostic.Run(r.Context())); err != nil {
-		return
-	}
+	defer func() {
+		s.diagMu.Lock()
+		s.diagInFlight = false
+		s.lastDiag = time.Now()
+		s.diagMu.Unlock()
+	}()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(diagnostic.Run(r.Context()))
 }
 
-// GenerateHTMLBytes creates a standalone HTML report in memory.
+// handlePower returns the OS power/sleep/crash journal report (default 7 days,
+// bounded 1..90 days) for the Web Dashboard modal.
+func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
+	if !requireGET(w, r) {
+		return
+	}
+	days := 7
+	if raw := r.URL.Query().Get("days"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 90 {
+			http.Error(w, "Параметр days должен быть целым числом от 1 до 90", http.StatusBadRequest)
+			return
+		}
+		days = n
+	}
+
+	s.powerMu.Lock()
+	if s.powerInFlight || time.Since(s.lastPower) < 2*time.Second {
+		s.powerMu.Unlock()
+		http.Error(w, "Сбор журнала питания уже выполняется — повторите через пару секунд", http.StatusTooManyRequests)
+		return
+	}
+	s.powerInFlight = true
+	s.powerMu.Unlock()
+
+	defer func() {
+		s.powerMu.Lock()
+		s.powerInFlight = false
+		s.lastPower = time.Now()
+		s.powerMu.Unlock()
+	}()
+
+	to := time.Now()
+	from := to.AddDate(0, 0, -days)
+	rep, err := power.Collect(r.Context(), from, to)
+	if err != nil {
+		http.Error(w, "Не удалось собрать отчёт по питанию и сбоям", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(rep)
+}
+
+// GenerateHTMLBytes creates a standalone offline HTML report in memory with
+// embedded CSS, JS, snapshot JSON, and active locale dictionary.
 func GenerateHTMLBytes(data map[string]any) ([]byte, error) {
 	indexBytes, err := staticFS.ReadFile("static/index.html")
 	if err != nil {
@@ -396,9 +636,26 @@ func GenerateHTMLBytes(data map[string]any) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read app.js: %w", err)
 	}
 
-	jsonData, err := json.Marshal(data)
+	// Strip transient session-only secrets before embedding into an exported file.
+	clean := make(map[string]any, len(data)+1)
+	for k, v := range data {
+		if k == "csrf_token" || k == "can_kill" {
+			continue
+		}
+		clean[k] = v
+	}
+	if _, ok := clean["timestamp"]; !ok {
+		clean["timestamp"] = time.Now().Format("2006-01-02 15:04:05")
+	}
+
+	jsonData, err := json.Marshal(clean)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal data: %w", err)
+	}
+
+	localeData, err := json.Marshal(locale.GetDictionary())
+	if err != nil {
+		localeData = []byte("{}")
 	}
 
 	htmlContent := string(indexBytes)
@@ -408,6 +665,9 @@ func GenerateHTMLBytes(data map[string]any) ([]byte, error) {
 	htmlContent = strings.Replace(htmlContent,
 		`<script src="app.js"></script>`,
 		fmt.Sprintf("<script>\n%s\n</script>", jsBytes), 1)
+	htmlContent = strings.Replace(htmlContent,
+		`<script id="injected-locale" type="application/json"></script>`,
+		fmt.Sprintf(`<script id="injected-locale" type="application/json">%s</script>`, localeData), 1)
 	htmlContent = strings.Replace(htmlContent,
 		`<script id="injected-data" type="application/json"></script>`,
 		fmt.Sprintf(`<script id="injected-data" type="application/json">%s</script>`, jsonData), 1)

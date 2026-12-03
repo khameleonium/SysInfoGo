@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -64,16 +65,26 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
-	var disks []DiskInfo
+	disks := make([]DiskInfo, 0, len(blkMap))
 	for _, d := range blkMap {
 		disks = append(disks, *d)
 	}
+	sort.Slice(disks, func(i, j int) bool {
+		return disks[i].DeviceName < disks[j].DeviceName
+	})
 
 	return &Info{Disks: disks}, warns, nil
 }
 
 func blockDeviceName(device string) string {
-	base := filepath.Base(device)
+	clean := cleanDiskDeviceName(device)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	if strings.HasPrefix(base, "nvme") || strings.HasPrefix(base, "mmcblk") || strings.HasPrefix(base, "loop") {
+		return base
+	}
 	name := strings.TrimRight(base, "0123456789")
 	if len(name) < 3 {
 		return ""
@@ -117,8 +128,10 @@ func readBlockDeviceInfo(blockName string) *DiskInfo {
 		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &d.TotalSectors)
 	}
 
-	if d.TotalSectors > 0 && d.BytesPerSector > 0 {
-		d.SizeGB = float64(d.BytesPerSector) * float64(d.TotalSectors) / (1024 * 1024 * 1024)
+	// Linux sysfs /sys/block/<dev>/size is ALWAYS expressed in 512-byte
+	// sectors regardless of hw_sector_size (even on 4Kn drives).
+	if d.TotalSectors > 0 {
+		d.SizeGB = float64(d.TotalSectors) * 512 / (1024 * 1024 * 1024)
 	}
 
 	if d.Model == "" {
@@ -148,14 +161,9 @@ func detectLinuxInterface(name string) string {
 }
 
 func collectSmartLinux(ctx context.Context, device string, d *DiskInfo) []output.Warning {
-	smartCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	smartCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	out, _, err := ExecSmartctl(smartCtx, "-A", device)
-	if err != nil {
-		return nil
-	}
-
-	parseSmartOutput(string(out), d)
+	collectSmartCached(smartCtx, device, d)
 	return nil
 }

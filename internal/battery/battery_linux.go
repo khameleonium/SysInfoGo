@@ -4,14 +4,32 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/user/sysinfogo/internal/output"
 )
 
+func findLinuxBatteryDir() string {
+	const base = "/sys/class/power_supply"
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		dir := filepath.Join(base, e.Name())
+		if typ, err := os.ReadFile(filepath.Join(dir, "type")); err == nil {
+			if strings.EqualFold(strings.TrimSpace(string(typ)), "Battery") {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
-	batDir := "/sys/class/power_supply/BAT0"
-	if _, err := os.Stat(batDir); os.IsNotExist(err) {
+	batDir := findLinuxBatteryDir()
+	if batDir == "" {
 		return &Info{Present: false}, nil, nil
 	}
 
@@ -36,7 +54,6 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	chargeFull, _ := readFloat(batDir + "/charge_full")
 	if chargeFull > 0 {
 		info.ChargePct = (chargeNow / chargeFull) * 100
-		info.HealthPct = info.ChargePct
 	}
 
 	energyNow, _ := readFloat(batDir + "/energy_now")

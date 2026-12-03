@@ -1,9 +1,7 @@
 'use strict';
 
 /* ------------------------------------------------------------------ *
- * SysInfoGo dashboard front-end.
- * No external dependencies: the line charts are drawn on a <canvas>
- * so the page works on an offline / air-gapped machine.
+ * SysInfoGo dashboard front-end (offline-first, zero external deps).
  * ------------------------------------------------------------------ */
 
 // ---- i18n -----------------------------------------------------------
@@ -16,25 +14,18 @@ function translateStaticDOM() {
     });
 }
 
-// ---- tiny DOM helpers --------------------------------------------------
+// ---- DOM helpers ----------------------------------------------------
 const $ = (sel, root = document) => root.querySelector(sel);
 
-const esc = (s) =>
-    String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, (c) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-    }[c]));
-
-// Build an element from a tag, an attribute object and children.
 function el(tag, attrs, ...kids) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
         if (v === false || v === null || v === undefined) continue;
         if (k === 'class') node.className = v;
         else if (k === 'text') node.textContent = v;
-        else if (k === 'html') node.innerHTML = v; // callers pass only escaped/static html
         else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
         else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
-        else node.setAttribute(k, v);
+        else node.setAttribute(k, String(v));
     }
     for (const kid of kids.flat()) {
         if (kid === null || kid === undefined || kid === false) continue;
@@ -49,48 +40,73 @@ function kv(key, value, valueClass) {
         el('span', { class: 'kv-val ' + (valueClass || ''), text: value }));
 }
 
-function progress(pct, left, right) {
+function progress(pct, left, right, customCls) {
     pct = Math.max(0, Math.min(100, pct || 0));
-    const cls = pct > 90 ? 'bg-danger' : pct > 75 ? 'bg-warn' : 'bg-accent';
-    return el('div', {},
-        el('div', { class: 'kv-pair', style: { fontSize: '0.8rem' } },
+    const cls = customCls || (pct > 90 ? 'bg-danger' : pct > 75 ? 'bg-warn' : 'bg-accent');
+    return el('div', { class: 'progress-block' },
+        el('div', { class: 'kv-pair progress-meta' },
             el('span', { text: left }),
             el('span', { text: `${right ? right + '  ' : ''}(${pct.toFixed(1)}%)` })),
-        el('div', { class: 'progress-container' },
-            el('div', { class: 'progress-bar ' + cls, style: { width: pct + '%' } })));
+        el('div', {
+            class: 'progress-container',
+            role: 'progressbar',
+            'aria-label': left,
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-valuenow': Math.round(pct),
+        }, el('div', { class: 'progress-bar ' + cls, style: { width: pct + '%' } })));
 }
 
 function setCard(id, ...children) {
     const body = $('#content-' + id);
     if (!body) return;
     const card = $('#card-' + id);
-    if (card) card.style.display = 'flex'; // cpu/memory share #card-cpuram
+    if (card) card.classList.remove('hidden');
     body.replaceChildren(...children.flat().filter(Boolean));
+}
+
+function showToast(msg) {
+    const t = $('#toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.remove('hidden');
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => t.classList.add('hidden'), 3200);
 }
 
 // ---- formatting -----------------------------------------------------
 function fmtGB(gb) {
-    if (!gb) return '0';
+    if (!gb) return '0 MB';
     return gb < 1 ? (gb * 1024).toFixed(1) + ' MB' : gb.toFixed(2) + ' GB';
 }
+
 function fmtBytes(b) {
-    if (!b) return '0 B';
-    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(b) / Math.log(1024));
+    if (!b || b < 0) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+    const i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
     return (b / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + u[i];
 }
+
 const tempClass = (c) => (c > 80 ? 'color-danger' : c > 65 ? 'color-warn' : 'color-ok');
 
 // ================================================================== //
-//  History: real timestamps, no synthetic padding.                    //
+//  History: real timestamps, unique keys per device                   //
 // ================================================================== //
 const MAX_POINTS = 120;
-const history = {}; // key -> [{t: ms, v: number}]
+const history = {};
 
 function pushHistory(key, value, tMs) {
     const arr = history[key] || (history[key] = []);
     arr.push({ t: tMs, v: value });
     if (arr.length > MAX_POINTS) arr.shift();
+}
+
+function gpuKey(prefix, g, idx) {
+    return `${prefix}:gpu:${idx}:${g.name || ''}`;
+}
+
+function diskKey(prefix, d, idx) {
+    return `${prefix}:disk:${idx}:${d.device_name || d.model || ''}`;
 }
 
 function recordHistory(d, tMs) {
@@ -100,17 +116,17 @@ function recordHistory(d, tMs) {
     });
     if (d.cpu?.package_temp > 0) pushHistory('temp:cpu', d.cpu.package_temp, tMs);
     if (d.cpu?.fan_speed_rpm > 0) pushHistory('fan:cpu', d.cpu.fan_speed_rpm, tMs);
-    (d.gpu?.gpus || []).forEach((g) => {
-        if (g.temp_c > 0) pushHistory('temp:gpu:' + g.name, g.temp_c, tMs);
+    (d.gpu?.gpus || []).filter((g) => !g.is_virtual).forEach((g, idx) => {
+        if (g.temp_c > 0) pushHistory(gpuKey('temp', g, idx), g.temp_c, tMs);
         const f = g.fan_speed_rpm > 0 ? g.fan_speed_rpm : g.fan_speed_pct;
-        if (f > 0) pushHistory('fan:gpu:' + g.name, f, tMs);
+        if (f > 0) pushHistory(gpuKey('fan', g, idx), f, tMs);
     });
-    (d.storage?.disks || []).forEach((s) => {
-        if (s.temp_c > 0) pushHistory('temp:disk:' + s.model, s.temp_c, tMs);
+    (d.storage?.disks || []).forEach((s, idx) => {
+        if (s.temp_c > 0) pushHistory(diskKey('temp', s, idx), s.temp_c, tMs);
     });
 }
 
-// ---- canvas line chart -------------------------------------------------
+// ---- canvas line chart ---------------------------------------------
 function drawChart(canvas, points, opts) {
     opts = opts || {};
     const dpr = window.devicePixelRatio || 1;
@@ -122,12 +138,12 @@ function drawChart(canvas, points, opts) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const padL = 52, padR = 10, padT = 10, padB = 22;
+    const padL = 56, padR = 12, padT = 12, padB = 24;
     const w = cssW - padL - padR;
     const h = cssH - padT - padB;
 
     if (!points || points.length < 2) {
-        ctx.fillStyle = '#94a3b8';
+        ctx.fillStyle = '#cbd5e1';
         ctx.font = '13px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(T('Сбор данных…'), cssW / 2, cssH / 2);
@@ -147,10 +163,9 @@ function drawChart(canvas, points, opts) {
     const x = (t) => padL + ((t - t0) / span) * w;
     const y = (v) => padT + h - ((v - vMin) / (vMax - vMin)) * h;
 
-    // grid + y labels
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '10px sans-serif';
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px sans-serif';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (let i = 0; i <= 4; i++) {
@@ -159,77 +174,142 @@ function drawChart(canvas, points, opts) {
         const val = vMax - ((vMax - vMin) / 4) * i;
         ctx.fillText(opts.fmt ? opts.fmt(val) : val.toFixed(0), padL - 6, gy);
     }
-    // x labels (relative seconds ago)
+
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let i = 0; i <= 3; i++) {
         const gx = padL + (w / 3) * i;
         const secsAgo = Math.round((t1 - (t0 + (span / 3) * i)) / 1000);
-        ctx.fillText(secsAgo === 0 ? T('сейчас') : `-${secsAgo}s`, gx, padT + h + 4);
+        ctx.fillText(secsAgo === 0 ? T('сейчас') : `-${secsAgo} с`, gx, padT + h + 5);
     }
 
-    // area + line
-    const color = opts.color || '#3b82f6';
+    const color = opts.color || '#60a5fa';
     ctx.beginPath();
     points.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
     ctx.lineTo(x(t1), padT + h);
     ctx.lineTo(x(t0), padT + h);
     ctx.closePath();
-    ctx.fillStyle = color + '22';
+    ctx.fillStyle = color + '28';
     ctx.fill();
 
     ctx.beginPath();
     points.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.75;
     ctx.stroke();
 }
 
-function sparkline(points, color) {
-    if (!points || points.length < 2) {
-        return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none"></svg>`;
-    }
+function buildSparkSVG(points, color) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'spark');
+    svg.setAttribute('viewBox', '0 0 100 26');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    if (!points || points.length < 2) return svg;
+
     const vs = points.map((p) => p.v);
     const min = Math.min(...vs), max = Math.max(...vs);
     const range = max - min || 1;
     const step = 100 / (points.length - 1);
     const pts = vs.map((v, i) => `${(i * step).toFixed(1)},${(24 - ((v - min) / range) * 22).toFixed(1)}`).join(' ');
-    return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none">
-        <polygon points="0,26 ${pts} 100,26" fill="${color}22"/>
-        <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
+
+    const poly = document.createElementNS(svgNS, 'polygon');
+    poly.setAttribute('points', `0,26 ${pts} 100,26`);
+    poly.setAttribute('fill', color + '28');
+    const line = document.createElementNS(svgNS, 'polyline');
+    line.setAttribute('points', pts);
+    line.setAttribute('fill', 'none');
+    line.setAttribute('stroke', color);
+    line.setAttribute('stroke-width', '1.5');
+    svg.append(poly, line);
+    return svg;
 }
 
-function sparkBox(metricKey, label, valueHtml, valueClass, color, onClick) {
-    const box = el('div', { class: 'spark-box', onclick: onClick });
-    box.append(el('div', { class: 'kv-pair' },
-        el('span', { class: 'kv-key', text: label }),
-        el('span', { class: 'kv-val ' + (valueClass || ''), html: valueHtml })));
-    box.insertAdjacentHTML('beforeend', sparkline(history[metricKey], color));
-    return box;
+function sparkBox(metricKey, label, valueText, valueClass, color, onClick) {
+    const disabled = state.isStatic || !onClick;
+    const btn = el('button', {
+        type: 'button',
+        class: 'spark-btn',
+        disabled,
+        title: disabled ? '' : 'Открыть подробный график',
+        onclick: disabled ? null : onClick,
+    },
+        el('div', { class: 'kv-pair' },
+            el('span', { class: 'kv-key', text: label }),
+            el('span', { class: 'kv-val ' + (valueClass || ''), text: valueText })),
+        buildSparkSVG(history[metricKey], color));
+    return btn;
 }
 
 // ================================================================== //
-//  Modals                                                             //
+//  Accessible Modals (focus trap, Escape, restore focus, Abort)       //
 // ================================================================== //
-let liveChart = null; // { key, title, unit, color, zeroBased }
+let liveChart = null;
+let lastFocusedEl = null;
+let modalAbort = null;
+
+function cancelModalFetch() {
+    if (modalAbort) {
+        modalAbort.abort();
+        modalAbort = null;
+    }
+}
 
 function openModal(title, ...body) {
+    cancelModalFetch();
+    if (!lastFocusedEl || !$('#modal').contains(document.activeElement)) {
+        lastFocusedEl = document.activeElement;
+    }
     $('#modal-title').textContent = title;
     $('#modal-body').replaceChildren(...body.flat().filter(Boolean));
-    $('#modal-overlay').style.display = 'block';
-    $('#modal').style.display = 'flex';
+    $('#modal-overlay').classList.remove('hidden');
+    $('#modal').classList.remove('hidden');
+    document.body.classList.add('modal-open');
+    $('#modal-close').focus();
 }
+
 function closeModal() {
-    $('#modal-overlay').style.display = 'none';
-    $('#modal').style.display = 'none';
+    cancelModalFetch();
+    $('#modal-overlay').classList.add('hidden');
+    $('#modal').classList.add('hidden');
+    document.body.classList.remove('modal-open');
     liveChart = null;
+    if (lastFocusedEl && typeof lastFocusedEl.focus === 'function') {
+        lastFocusedEl.focus();
+    }
+    lastFocusedEl = null;
 }
-window.closeModal = closeModal;
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+document.addEventListener('keydown', (e) => {
+    const modal = $('#modal');
+    if (modal.classList.contains('hidden')) return;
+    if (e.key === 'Escape') {
+        closeModal();
+        return;
+    }
+    if (e.key === 'Tab') {
+        const focusables = [...modal.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+        }
+    }
+});
+
+window.addEventListener('resize', () => {
+    if (liveChart) renderLiveChart();
+});
 
 function openHistoryChart(key, title, unit, color, zeroBased) {
     liveChart = { key, title, unit, color, zeroBased };
-    const canvas = el('canvas', { id: 'live-canvas' });
+    const canvas = el('canvas', { id: 'live-canvas', role: 'img', 'aria-label': title });
     const wrap = el('div', { class: 'chart-wrap' }, canvas);
     const stats = el('div', { class: 'chart-stats', id: 'chart-stats' });
     openModal(title, stats, wrap);
@@ -258,22 +338,37 @@ function renderLiveChart() {
 }
 
 async function openSmart(device) {
-    openModal('SMART: ' + device, el('div', { text: T('Загрузка…'), style: { textAlign: 'center' } }));
+    openModal('SMART: ' + device, el('div', { text: T('Загрузка…'), style: { textAlign: 'center', padding: '24px' } }));
+    const ac = new AbortController();
+    modalAbort = ac;
     try {
-        const r = await fetch('api/smart?device=' + encodeURIComponent(device));
+        const r = await fetch('api/smart?device=' + encodeURIComponent(device), { signal: ac.signal });
         const txt = await r.text();
+        if (!r.ok) {
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: txt || `HTTP ${r.status}` }));
+            return;
+        }
         $('#modal-body').replaceChildren(el('pre', { class: 'pre-box', text: txt }));
     } catch (e) {
-        $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: String(e) }));
+        if (e.name !== 'AbortError') {
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: T('Ошибка') + ': ' + e.message }));
+        }
     }
 }
-window.openSmart = openSmart;
 
 async function openDiagnostic() {
     openModal(T('Диагностика системы и сенсоров'),
-        el('div', { class: 'color-warn', style: { padding: '30px', textAlign: 'center' }, text: '⌛ ' + T('Сканирование…') }));
+        el('div', { class: 'color-warn', style: { padding: '28px', textAlign: 'center' }, text: T('Сканирование…') }));
+    const ac = new AbortController();
+    modalAbort = ac;
     try {
-        const d = await (await fetch('api/diagnostic')).json();
+        const r = await fetch('api/diagnostic', { signal: ac.signal });
+        if (!r.ok) {
+            const msg = await r.text();
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: msg || `HTTP ${r.status}` }));
+            return;
+        }
+        const d = await r.json();
         const box = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } });
         box.append(el('div', { class: 'diag-head' },
             el('span', {}, el('b', { text: T('ОС') + ': ' }), `${d.os} (${d.kernel})`),
@@ -303,17 +398,113 @@ async function openDiagnostic() {
         });
         $('#modal-body').replaceChildren(box);
     } catch (e) {
-        $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: T('Не удалось загрузить отчёт') + ': ' + e }));
+        if (e.name !== 'AbortError') {
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: T('Ошибка') + ': ' + e.message }));
+        }
     }
 }
-window.openDiagnostic = openDiagnostic;
+
+const POWER_LABELS = {
+    boot: 'Загрузка ОС',
+    shutdown_clean: 'Штатное выключение',
+    shutdown_unexpected: 'Нештатное завершение',
+    crash: 'Критический сбой',
+    sleep_enter: 'Уход в сон',
+    sleep_exit: 'Пробуждение',
+    driver_or_hardware_fault: 'Сбой драйвера/оборудования',
+    service_fault: 'Сбой службы',
+    app_crash: 'Падение приложения',
+    app_hang: 'Зависание приложения',
+};
+
+async function openPower(days = 7) {
+    openModal(T('Питание и сбои') + ` (${days} дн.)`,
+        el('div', { class: 'color-warn', style: { padding: '28px', textAlign: 'center' }, text: T('Загрузка…') }));
+    const ac = new AbortController();
+    modalAbort = ac;
+    try {
+        const r = await fetch(`api/power?days=${days}`, { signal: ac.signal });
+        if (!r.ok) {
+            const msg = await r.text();
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: msg || `HTTP ${r.status}` }));
+            return;
+        }
+        const rep = await r.json();
+        const box = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } });
+
+        box.append(el('div', { class: 'power-controls' },
+            ...[7, 30, 90].map((d) => el('button', {
+                type: 'button',
+                class: 'btn btn-sm ' + (d === days ? 'btn-accent' : ''),
+                text: `${d} дн.`,
+                onclick: () => openPower(d),
+            }))));
+
+        if (rep.current_session) {
+            const cs = rep.current_session;
+            const kind = cs.type === 'sleep_exit' ? T('выход из сна (пробуждение)') : T('полное включение');
+            const ts = new Date(cs.timestamp).toLocaleString('ru-RU');
+            const errCount = (cs.nearby_errors || []).length;
+            box.append(el('div', { class: 'diag-head' },
+                el('span', {}, el('b', { text: T('Текущая сессия:') + ' ' }), `${ts} — ${kind}`),
+                el('span', { class: errCount ? 'color-danger' : 'color-ok', text: errCount ? `Ошибок рядом со стартом: ${errCount}` : 'Ошибок рядом со стартом нет' })));
+        }
+
+        const st = rep.stats || {};
+        const stats = [
+            ['Загрузок', st.boots || 0, false],
+            ['Штатных выключений', st.clean_shutdowns || 0, false],
+            ['Нештатных завершений', st.unexpected_shutdowns || 0, (st.unexpected_shutdowns || 0) > 0],
+            ['Сон / пробуждение', `${st.sleep_enters || 0} / ${st.sleep_exits || 0}`, false],
+            ['Критических сбоев', st.crashes || 0, (st.crashes || 0) > 0],
+            ['Сбоев драйвера/железа', st.driver_or_hardware_faults || 0, (st.driver_or_hardware_faults || 0) > 0],
+            ['Сбоев служб', st.service_faults || 0, (st.service_faults || 0) > 0],
+            ['Падений приложений', st.app_crashes || 0, (st.app_crashes || 0) > 0],
+            ['Зависаний приложений', st.app_hangs || 0, (st.app_hangs || 0) > 0],
+        ];
+        const grid = el('div', { class: 'power-grid' },
+            ...stats.map(([lbl, val, warn]) => el('div', { class: 'power-stat' },
+                el('span', { class: 'kv-key', text: lbl }),
+                el('strong', { class: warn ? 'color-danger' : 'color-ok', text: String(val) }))));
+        box.append(grid);
+
+        if (rep.warnings?.length) {
+            const wb = el('div', { class: 'alert-box' }, el('b', { text: T('Предупреждения') + ':' }));
+            rep.warnings.forEach((w) => wb.append(el('div', { text: '• ' + w.message })));
+            box.append(wb);
+        }
+
+        const tl = (rep.timeline || []).slice(-30).reverse();
+        if (tl.length) {
+            const list = el('div', { class: 'diag-card' }, el('div', { class: 'diag-title', text: `${T('Хронология')} (последние ${tl.length} из ${rep.timeline.length})` }));
+            tl.forEach((ev) => {
+                const isErr = ['crash', 'shutdown_unexpected', 'driver_or_hardware_fault', 'service_fault', 'app_crash', 'app_hang'].includes(ev.type);
+                const item = el('div', { class: 'diag-item ' + (isErr ? 'fail' : 'ok') },
+                    el('div', { class: 'diag-item-header' },
+                        el('span', { text: `${new Date(ev.timestamp).toLocaleString('ru-RU')} — ${T(POWER_LABELS[ev.type] || ev.type)}` }),
+                        el('span', { class: 'tag', text: ev.code || ev.source })));
+                if (ev.message) item.append(el('div', { class: 'diag-value', text: ev.message.split('\n')[0].slice(0, 180) }));
+                list.append(item);
+            });
+            box.append(list);
+        } else {
+            box.append(el('p', { class: 'color-dim', text: 'Событий за выбранный период не найдено.' }));
+        }
+
+        $('#modal-body').replaceChildren(box);
+    } catch (e) {
+        if (e.name !== 'AbortError') {
+            $('#modal-body').replaceChildren(el('div', { class: 'color-danger', text: T('Ошибка') + ': ' + e.message }));
+        }
+    }
+}
 
 function openDisplays() {
     const list = state.data?.gpu?.displays || [];
     openModal(T('Мониторы и Дисплеи'),
         el('div', { style: { display: 'flex', flexDirection: 'column', gap: '0.75rem' } },
             ...list.map((dsp) => {
-                const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title', text: dsp.name }));
+                const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title' }, el('span', { text: dsp.name })));
                 let res = dsp.resolution || '';
                 if (dsp.refresh_rate > 0) res += ` @ ${dsp.refresh_rate}Hz`;
                 if (res) c.append(kv(T('Разрешение'), res));
@@ -323,22 +514,41 @@ function openDisplays() {
                 return c;
             })));
 }
-window.openDisplays = openDisplays;
 
-async function confirmKill(pid, name) {
+function confirmKill(pid, name) {
+    const confirmBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-danger',
+        text: T('Завершить'),
+        onclick: () => doKill(pid, name, confirmBtn),
+    });
+    const cancelBtn = el('button', { type: 'button', class: 'btn', text: T('Отмена'), onclick: closeModal });
     openModal(T('Завершить процесс') + '?',
         el('p', { text: `${name} (PID ${pid})` }),
-        el('div', { class: 'modal-actions' },
-            el('button', { class: 'btn btn-danger', text: T('Завершить'), onclick: () => doKill(pid) }),
-            el('button', { class: 'btn', text: T('Отмена'), onclick: closeModal })));
+        el('p', { class: 'modal-note', text: 'Внимание: процесс будет завершён принудительно (SIGKILL / TerminateProcess), несохранённые данные будут потеряны.' }),
+        el('div', { class: 'modal-actions' }, cancelBtn, confirmBtn));
+    cancelBtn.focus();
 }
-async function doKill(pid) {
+
+async function doKill(pid, name, btn) {
+    if (btn) btn.disabled = true;
     try {
-        const r = await fetch('api/process/terminate?pid=' + pid, { method: 'POST' });
-        if (r.ok) { closeModal(); tick(); }
-        else openModal(T('Ошибка'), el('div', { class: 'color-danger', text: await r.text() }));
+        const headers = {};
+        if (state.csrfToken) headers['X-SysInfoGo-CSRF'] = state.csrfToken;
+        const r = await fetch('api/process/terminate?pid=' + encodeURIComponent(pid), {
+            method: 'POST',
+            headers,
+        });
+        if (r.ok) {
+            closeModal();
+            showToast(`Процесс ${name} (PID ${pid}) завершён`);
+            state.forceRefresh = true;
+            tick();
+        } else {
+            openModal(T('Ошибка'), el('div', { class: 'color-danger', text: (await r.text()) || `HTTP ${r.status}` }));
+        }
     } catch (e) {
-        openModal(T('Ошибка'), el('div', { class: 'color-danger', text: String(e) }));
+        openModal(T('Ошибка'), el('div', { class: 'color-danger', text: e.message || String(e) }));
     }
 }
 
@@ -347,19 +557,31 @@ async function doKill(pid) {
 // ================================================================== //
 function renderHeader(d) {
     const s = d.summary || {};
-    $('#header-meta').replaceChildren(
-        el('div', {}, el('span', { class: 'os-name', text: s.os || '' }), s.arch ? ` (${s.arch})` : ''),
-        el('div', { text: 'Uptime: ' + (s.uptime || '') }),
-        el('div', { text: T('Обновлено') + ': ' + (d.timestamp || '') }));
+    const parts = [];
+    if (s.os) parts.push(el('div', {}, el('span', { class: 'os-name', text: s.os }), s.arch ? ` (${s.arch})` : ''));
+    if (s.uptime) parts.push(el('div', { text: `${T('Время работы')}: ${s.uptime}` }));
+    if (d.timestamp) parts.push(el('div', { text: `${T('Обновлено')}: ${d.timestamp}` }));
+    if (parts.length) $('#header-meta').replaceChildren(...parts);
+}
+
+function renderWarnings(warns) {
+    const banner = $('#warnings-banner');
+    const list = $('#warnings-list');
+    if (!warns || !warns.length) {
+        banner.classList.add('hidden');
+        return;
+    }
+    list.replaceChildren(...warns.map((w) => el('li', { text: w.message })));
+    banner.classList.remove('hidden');
 }
 
 function renderSummary(s) {
     const rows = [
-        kv(T('Система'), s.os),
+        kv(T('Система'), s.os || T('неизвестно')),
         s.kernel && kv(T('Ядро'), s.kernel),
         s.arch && kv(T('Архитектура'), s.arch),
         s.hostname && kv(T('Хост'), s.hostname),
-        s.uptime && kv(T('Uptime'), s.uptime),
+        s.uptime && kv(T('Время работы'), s.uptime),
         s.boot_time && kv(T('Запуск'), s.boot_time),
         s.motherboard && kv(T('Материнская плата'), s.motherboard),
         s.virtualization && kv(T('Виртуализация'), s.virtualization, 'color-accent'),
@@ -371,22 +593,23 @@ function renderSummary(s) {
 function renderCPU(c) {
     const rows = [kv(T('Модель'), c.model || T('неизвестно'))];
     if (c.architecture || c.vendor) rows.push(kv(T('Архитектура'), c.architecture || c.vendor));
-    if (c.physical_cores > 0 || c.logical_cores > 0)
+    if (c.physical_cores > 0 || c.logical_cores > 0) {
         rows.push(kv(T('Ядра'), `${c.physical_cores || '?'} / ${c.logical_cores || '?'}`));
+    }
     if (c.current_speed_ghz > 0) rows.push(kv(T('Частота'), c.current_speed_ghz.toFixed(2) + ' GHz'));
     else if (c.max_speed_ghz > 0) rows.push(kv(T('Частота (макс.)'), c.max_speed_ghz.toFixed(2) + ' GHz'));
 
     if (c.package_temp > 0) {
         rows.push(sparkBox('temp:cpu', T('Температура'),
-            `🔥 ${esc(c.package_temp.toFixed(1))} °C`, tempClass(c.package_temp), '#f97316',
-            () => openHistoryChart('temp:cpu', T('Температура CPU'), '°C', '#f97316', false)));
+            `${c.package_temp.toFixed(1)} °C`, tempClass(c.package_temp), '#f97316',
+            () => openHistoryChart('temp:cpu', T('Температура') + ' CPU', '°C', '#f97316', false)));
     } else {
         rows.push(kv(T('Температура'), T('нет доступа к датчику'), 'color-dim'));
     }
     if (c.fan_speed_rpm > 0) {
         rows.push(sparkBox('fan:cpu', T('Кулер CPU'),
-            `🌀 ${esc(c.fan_speed_rpm)} RPM`, 'color-accent', '#06b6d4',
-            () => openHistoryChart('fan:cpu', T('Кулер CPU'), 'RPM', '#06b6d4', true)));
+            `${c.fan_speed_rpm} RPM`, 'color-accent', '#22d3ee',
+            () => openHistoryChart('fan:cpu', T('Кулер CPU'), 'RPM', '#22d3ee', true)));
     } else {
         rows.push(kv(T('Кулер CPU'), T('нет датчика'), 'color-dim'));
     }
@@ -403,44 +626,61 @@ function renderMemory(m) {
         rows.push(kv(T('Тип ОЗУ'), spec, 'color-accent'));
     }
     rows.push(progress(m.usage_percent, T('Загрузка ОЗУ'), `${fmtGB(m.used_gb)} / ${fmtGB(m.total_gb)}`));
-    if (m.swap_total_gb > 0)
+    if (m.swap_total_gb > 0) {
         rows.push(progress((m.swap_used_gb / m.swap_total_gb) * 100, 'Swap', `${fmtGB(m.swap_used_gb)} / ${fmtGB(m.swap_total_gb)}`));
+    }
     if (m.slots?.length) {
         const ul = el('ul', { class: 'slot-list' });
         m.slots.forEach((sl) => {
             const parts = [sl.form_factor, sl.type, sl.speed_mts ? sl.speed_mts + ' MT/s' : '', sl.model ? `(${sl.model})` : ''].filter(Boolean);
-            ul.append(el('li', { text: `${sl.locator || 'Slot'}: ${sl.manufacturer || ''} ${sl.size_gb} GB ${parts.join(' ')}` }));
+            ul.append(el('li', { text: `${sl.locator || 'Слот'}: ${sl.manufacturer || ''} ${sl.size_gb} GB ${parts.join(' ')}`.trim() }));
         });
         rows.push(el('div', {}, el('strong', { text: `${T('Слоты')} (${m.used_slots || m.slots.length}/${m.total_slots || m.slots.length})` }), ul));
     }
     setCard('memory', rows);
 }
 
+function renderMotherboard(mb) {
+    if (!mb) return;
+    const rows = [
+        mb.manufacturer && kv(T('Производитель'), mb.manufacturer),
+        mb.model && kv(T('Модель'), mb.model),
+        mb.serial && kv(T('Серийный номер'), mb.serial),
+        mb.bios_vendor && kv('BIOS', mb.bios_vendor),
+        mb.bios_version && kv(T('Версия BIOS'), mb.bios_version),
+        mb.bios_date && kv(T('Дата BIOS'), mb.bios_date),
+    ].filter(Boolean);
+    if (rows.length) setCard('motherboard', rows);
+}
+
 function renderGPU(g) {
     const gpus = (g.gpus || []).filter((x) => !x.is_virtual);
     if (!gpus.length && !(g.displays || []).length) return;
     const rows = [];
-    gpus.forEach((x) => {
-        const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title', text: x.name }));
+    gpus.forEach((x, idx) => {
+        const c = el('div', { class: 'sub-card' }, el('div', { class: 'sub-card-title' }, el('span', { text: x.name || T('неизвестно') })));
         if (x.vram_mb > 0) c.append(kv('VRAM', (x.vram_mb / 1024).toFixed(2) + ' GB'));
         if (x.driver_version) c.append(kv(T('Драйвер'), x.driver_version));
         if (x.temp_c > 0) {
-            const key = 'temp:gpu:' + x.name;
-            c.append(sparkBox(key, T('Температура'), `🔥 ${esc(x.temp_c.toFixed(1))} °C`, tempClass(x.temp_c), '#f97316',
-                () => openHistoryChart(key, x.name + ' — ' + T('температура'), '°C', '#f97316', false)));
+            const key = gpuKey('temp', x, idx);
+            c.append(sparkBox(key, T('Температура'), `${x.temp_c.toFixed(1)} °C`, tempClass(x.temp_c), '#f97316',
+                () => openHistoryChart(key, `${x.name} — ${T('Температура')}`, '°C', '#f97316', false)));
         }
         const fan = x.fan_speed_rpm > 0 ? `${x.fan_speed_rpm} RPM` : x.fan_speed_pct > 0 ? `${x.fan_speed_pct.toFixed(0)}%` : '';
         if (fan) {
-            const key = 'fan:gpu:' + x.name;
-            c.append(sparkBox(key, T('Кулер GPU'), `🌀 ${esc(fan)}`, 'color-accent', '#06b6d4',
-                () => openHistoryChart(key, x.name + ' — ' + T('кулер'), x.fan_speed_rpm > 0 ? 'RPM' : '%', '#06b6d4', true)));
+            const key = gpuKey('fan', x, idx);
+            c.append(sparkBox(key, T('Кулер GPU'), fan, 'color-accent', '#22d3ee',
+                () => openHistoryChart(key, `${x.name} — ${T('Кулер GPU')}`, x.fan_speed_rpm > 0 ? 'RPM' : '%', '#22d3ee', true)));
         }
-        if (x.gpu_load_pct > 0) c.append(progress(x.gpu_load_pct, T('Загрузка GPU')));
+        if (x.gpu_load_pct > 0 || (x.temp_c > 0 && x.vendor === 'NVIDIA')) {
+            c.append(progress(x.gpu_load_pct, T('Загрузка GPU')));
+        }
         if (x.power_watts > 0) c.append(kv(T('Потребление'), x.power_watts.toFixed(1) + ' W'));
         rows.push(c);
     });
-    if ((g.displays || []).length)
-        rows.push(el('button', { class: 'btn btn-wide', onclick: openDisplays, text: `${T('Мониторы и Дисплеи')} (${g.displays.length})` }));
+    if ((g.displays || []).length) {
+        rows.push(el('button', { type: 'button', class: 'btn btn-wide', onclick: openDisplays, text: `${T('Мониторы и Дисплеи')} (${g.displays.length})` }));
+    }
     setCard('gpu', rows);
 }
 
@@ -448,13 +688,10 @@ function renderBattery(b) {
     if (!b || !b.present) return;
     const rows = [kv(T('Статус'), T(b.status))];
     const cls = b.charge_pct < 20 ? 'bg-danger' : b.charge_pct < 50 ? 'bg-warn' : 'bg-ok';
-    rows.push(el('div', {},
-        el('div', { class: 'kv-pair', style: { fontSize: '0.8rem' } },
-            el('span', { text: T('Заряд') }), el('span', { text: b.charge_pct.toFixed(0) + '%' })),
-        el('div', { class: 'progress-container' }, el('div', { class: 'progress-bar ' + cls, style: { width: b.charge_pct + '%' } }))));
+    rows.push(progress(b.charge_pct, T('Заряд'), '', cls));
     if (b.time_remain) rows.push(kv(T('Осталось'), b.time_remain));
-    if (b.health_pct > 0) rows.push(kv(T('Износ'), b.health_pct.toFixed(0) + '%'));
-    if (b.cycle_count > 0) rows.push(kv(T('Циклов'), b.cycle_count));
+    if (b.health_pct > 0) rows.push(kv(T('Здоровье'), b.health_pct.toFixed(0) + '%'));
+    if (b.cycle_count > 0) rows.push(kv(T('Циклов'), String(b.cycle_count)));
     setCard('battery', rows);
 }
 
@@ -465,86 +702,143 @@ function renderNetwork(net) {
     const grid = el('div', { class: 'network-grid' });
     net.interfaces.forEach((i) => {
         const key = 'net:' + i.name;
-        const card = el('div', { class: 'sub-card clickable', onclick: () => openHistoryChart(key, T('Сеть') + ': ' + i.name, 'Mbps', '#3b82f6', true) },
-            el('div', { class: 'sub-card-title' }, el('span', { text: i.name }),
-                el('span', { class: i.status === 'up' ? 'color-ok' : 'color-dim', text: ' ●' })));
+        const isUp = i.status === 'up';
+        const card = el('div', { class: 'sub-card' },
+            el('div', { class: 'sub-card-title' },
+                el('span', { text: i.name }),
+                el('span', { class: 'status-pill ' + (isUp ? 'up' : 'down'), text: isUp ? 'UP' : 'DOWN' })));
         if (i.ipv4?.length) card.append(kv('IPv4', i.ipv4[0]));
-        if (i.speed_recv_mbps > 0 || i.speed_sent_mbps > 0) {
-            card.append(el('div', { class: 'kv-pair' },
-                el('span', { class: 'kv-key', text: T('Скорость') }),
-                el('span', { class: 'kv-val' },
-                    el('span', { class: 'color-accent', text: `↓ ${(i.speed_recv_mbps || 0).toFixed(2)}` }), ' | ',
-                    el('span', { style: { color: 'var(--accent-purple)' }, text: `↑ ${(i.speed_sent_mbps || 0).toFixed(2)} Mbps` }))));
-        } else {
-            card.append(kv(T('Трафик'), `RX ${fmtBytes(i.bytes_recv)} / TX ${fmtBytes(i.bytes_sent)}`));
-        }
-        card.insertAdjacentHTML('beforeend', sparkline(history[key], '#3b82f6'));
+        card.append(el('div', { class: 'kv-pair' },
+            el('span', { class: 'kv-key', text: T('Скорость') }),
+            el('span', { class: 'kv-val' },
+                el('span', { class: 'color-accent', text: `↓ ${(i.speed_recv_mbps || 0).toFixed(2)}` }), ' | ',
+                el('span', { class: 'color-purple', text: `↑ ${(i.speed_sent_mbps || 0).toFixed(2)} Mbps` }))));
+        card.append(kv(T('Трафик'), `RX ${fmtBytes(i.bytes_recv)} / TX ${fmtBytes(i.bytes_sent)}`));
+        card.append(sparkBox(key, T('Активность сети'), `${((i.speed_recv_mbps || 0) + (i.speed_sent_mbps || 0)).toFixed(2)} Mbps`, 'color-accent', '#60a5fa',
+            () => openHistoryChart(key, `${T('Сеть')}: ${i.name}`, 'Mbps', '#60a5fa', true)));
         grid.append(card);
     });
     rows.push(grid);
     setCard('network', rows);
 }
 
-// processes: update the table body in place so scroll position survives.
+// Processes table: preserves scroll & search filter across live polls.
 let showAllProcs = false;
+let procQuery = '';
+
 function renderProcesses(p) {
     if (!p?.processes) return;
-    $('#card-processes').style.display = 'flex';
+    $('#card-processes').classList.remove('hidden');
     const body = $('#content-processes');
-    let table = $('#proc-table');
-    if (!table) {
+    const canKill = Boolean(state.canKill && !state.isStatic);
+
+    if (!$('#proc-table')) {
         body.replaceChildren();
-        const wrap = el('div', { class: 'table-container', style: { maxHeight: '400px', overflowY: 'auto' } });
-        table = el('table', { id: 'proc-table' });
-        table.append(el('thead', {}, el('tr', {},
-            el('th', { text: 'PID' }), el('th', { text: T('Имя') }),
-            el('th', { class: 'text-right', text: 'CPU %' }), el('th', { class: 'text-right', text: 'RAM %' }))));
-        table.append(el('tbody', { id: 'proc-tbody' }));
+        const search = el('input', {
+            type: 'search',
+            id: 'proc-search',
+            class: 'input',
+            placeholder: T('Поиск процесса…'),
+            'aria-label': T('Поиск процесса…'),
+            oninput: (e) => { procQuery = e.target.value.trim().toLowerCase(); renderProcesses(state.data?.processes); },
+        });
+        const toolbar = el('div', { class: 'proc-toolbar' }, search, el('div', { id: 'proc-count' }));
+        const wrap = el('div', { class: 'table-container' });
+        const table = el('table', { id: 'proc-table' },
+            el('thead', { id: 'proc-thead' }),
+            el('tbody', { id: 'proc-tbody' }));
         wrap.append(table);
         const foot = el('div', { class: 'proc-foot' },
-            el('button', { class: 'btn', id: 'proc-toggle', onclick: () => { showAllProcs = !showAllProcs; renderProcesses(state.data.processes); } }),
-            el('div', { id: 'proc-count' }));
-        body.append(wrap, foot);
+            el('button', { type: 'button', class: 'btn', id: 'proc-toggle', onclick: () => { showAllProcs = !showAllProcs; renderProcesses(state.data?.processes); } }));
+        body.append(toolbar, wrap, foot);
     }
-    const list = showAllProcs ? p.processes : p.processes.slice(0, 10);
+
+    const headCols = [
+        el('th', { text: 'PID' }),
+        el('th', { text: T('Имя') }),
+        el('th', { text: T('Пользователь') }),
+        el('th', { class: 'text-right', text: 'CPU %' }),
+        el('th', { class: 'text-right', text: 'RAM %' }),
+    ];
+    if (canKill) headCols.push(el('th', { class: 'text-right', text: T('Действие') }));
+    $('#proc-thead').replaceChildren(el('tr', {}, ...headCols));
+
+    let filtered = p.processes;
+    if (procQuery) {
+        filtered = filtered.filter((pr) =>
+            String(pr.pid).includes(procQuery) ||
+            (pr.name || '').toLowerCase().includes(procQuery) ||
+            (pr.user || '').toLowerCase().includes(procQuery));
+    }
+    const list = showAllProcs ? filtered : filtered.slice(0, 10);
+
     const tb = $('#proc-tbody');
-    tb.replaceChildren(...list.map((pr) =>
-        el('tr', { class: 'hover-row clickable', onclick: () => confirmKill(pr.pid, pr.name) },
-            el('td', { text: pr.pid }),
-            el('td', { text: pr.name.length > 30 ? pr.name.slice(0, 29) + '…' : pr.name }),
+    tb.replaceChildren(...list.map((pr) => {
+        const shortName = pr.name.length > 32 ? pr.name.slice(0, 31) + '…' : pr.name;
+        const cells = [
+            el('td', { text: String(pr.pid) }),
+            el('td', { text: shortName, title: pr.name }),
+            el('td', { text: pr.user || '—' }),
             el('td', { class: 'text-right', text: (pr.cpu_pct ?? 0).toFixed(1) }),
-            el('td', { class: 'text-right', text: (pr.mem_pct ?? 0).toFixed(1) }))));
-    $('#proc-toggle').textContent = showAllProcs ? T('Скрыть') : T('Показать все');
+            el('td', { class: 'text-right', text: (pr.mem_pct ?? 0).toFixed(1) }),
+        ];
+        if (canKill) {
+            cells.push(el('td', { class: 'text-right' },
+                el('button', {
+                    type: 'button',
+                    class: 'btn btn-sm btn-danger',
+                    text: T('Завершить'),
+                    'aria-label': `${T('Завершить процесс')} ${pr.name} (PID ${pr.pid})`,
+                    onclick: () => confirmKill(pr.pid, pr.name),
+                })));
+        }
+        return el('tr', { class: 'hover-row' }, ...cells);
+    }));
+
+    $('#proc-toggle').textContent = showAllProcs ? T('Скрыть') : `${T('Показать все')} (${filtered.length})`;
     $('#proc-count').textContent = `${T('Всего процессов')}: ${p.total_count}`;
 }
 
 function renderStorage(st) {
     if (!st?.disks) return;
     const grid = el('div', { class: 'storage-grid' });
-    st.disks.forEach((d) => {
-        const card = el('div', { class: 'sub-card' + (d.device_name ? ' clickable' : ''), onclick: d.device_name ? () => openSmart(d.device_name) : null });
+    st.disks.forEach((d, idx) => {
+        const card = el('div', { class: 'sub-card' });
         card.append(el('div', { class: 'sub-card-title' },
             el('span', { text: d.model || T('неизвестно') }),
             el('span', { class: 'tag', text: d.is_ramdisk ? 'RAM' : (d.media_type || '') })));
         card.append(kv(T('Объём'), (d.size_gb || 0).toFixed(1) + ' GB' + (d.interface ? ' · ' + d.interface : '')));
-        if (d.read_mbps > 0 || d.write_mbps > 0)
-            card.append(kv(T('I/O'), `R ${(d.read_mbps || 0).toFixed(1)} / W ${(d.write_mbps || 0).toFixed(1)} MB/s`));
-        if (d.health)
-            card.append(kv('SMART', d.health, /pass|ok/i.test(d.health) ? 'color-ok' : 'color-danger'));
+        if (d.read_mbps > 0 || d.write_mbps > 0) {
+            card.append(kv('I/O', `R ${(d.read_mbps || 0).toFixed(1)} / W ${(d.write_mbps || 0).toFixed(1)} MB/s`));
+        }
+        if (d.health) {
+            card.append(kv('SMART', d.health, /pass|ok|verified/i.test(d.health) ? 'color-ok' : /warn/i.test(d.health) ? 'color-warn' : 'color-danger'));
+        }
         if (d.temp_c > 0) {
-            const key = 'temp:disk:' + d.model;
-            card.append(sparkBox(key, T('Температура'), `🔥 ${esc(d.temp_c.toFixed(1))} °C`,
+            const key = diskKey('temp', d, idx);
+            card.append(sparkBox(key, T('Температура'), `${d.temp_c.toFixed(1)} °C`,
                 d.temp_c > 55 ? 'color-danger' : d.temp_c > 45 ? 'color-warn' : 'color-ok', '#f97316',
-                (ev) => { ev.stopPropagation(); openHistoryChart(key, d.model + ' — ' + T('температура'), '°C', '#f97316', false); }));
+                () => openHistoryChart(key, `${d.model || d.device_name} — ${T('Температура')}`, '°C', '#f97316', false)));
         }
         (d.partitions || []).forEach((pt) => {
-            if (pt.mount_point) card.append(progress(pt.used_pct, pt.mount_point, `${(pt.free_gb || 0).toFixed(1)} GB ${T('свободно')}`));
+            if (pt.mount_point) {
+                card.append(progress(pt.used_pct, pt.mount_point, `${(pt.free_gb || 0).toFixed(1)} GB ${T('свободно')}`));
+            }
         });
         const warns = (d.smart || []).filter((s) => s.is_warning);
         if (warns.length) {
             const box = el('div', { class: 'alert-box' }, el('b', { text: T('Внимание') + '! ' }));
             warns.forEach((s) => box.append(el('div', { text: `${s.name}: ${s.raw_value}` })));
             card.append(box);
+        }
+        if (!state.isStatic && !d.is_ramdisk && d.device_name) {
+            card.append(el('div', { class: 'card-actions-row' },
+                el('button', {
+                    type: 'button',
+                    class: 'btn btn-sm btn-wide',
+                    text: 'Подробный SMART',
+                    onclick: () => openSmart(d.device_name),
+                })));
         }
         grid.append(card);
     });
@@ -553,13 +847,17 @@ function renderStorage(st) {
 
 function render(d) {
     if (!d) return;
-    if (d.summary) { renderHeader(d); renderSummary(d.summary); }
+    $('#loading-state').classList.add('hidden');
+    renderHeader(d);
+    renderWarnings(d.warnings);
+    if (d.summary) renderSummary(d.summary);
     if (d.cpu || d.memory) {
-        $('#card-cpuram').style.display = 'flex';
+        $('#card-cpuram').classList.remove('hidden');
         if (d.cpu) renderCPU(d.cpu);
         if (d.memory) renderMemory(d.memory);
     }
     if (d.gpu) renderGPU(d.gpu);
+    if (d.motherboard) renderMotherboard(d.motherboard);
     if (d.battery) renderBattery(d.battery);
     if (d.network) renderNetwork(d.network);
     if (d.processes) renderProcesses(d.processes);
@@ -568,53 +866,117 @@ function render(d) {
 }
 
 // ================================================================== //
-//  Poll loop                                                          //
+//  Connection state & poll loop                                       //
 // ================================================================== //
-const state = { data: null, intervalMs: 2000, inFlight: false, backoff: 0 };
+const state = {
+    data: null,
+    intervalMs: 2000,
+    inFlight: false,
+    forceRefresh: false,
+    backoff: 0,
+    isStatic: false,
+    canKill: false,
+    csrfToken: '',
+};
+
+function setConnStatus(mode, detail) {
+    const badge = $('#live-badge');
+    const banner = $('#conn-banner');
+    badge.classList.remove('hidden', 'badge-warn', 'badge-danger', 'badge-static');
+    if (mode === 'live') {
+        badge.textContent = 'LIVE';
+        banner.classList.add('hidden');
+    } else if (mode === 'connecting') {
+        badge.textContent = 'ПОДКЛЮЧЕНИЕ…';
+        badge.classList.add('badge-warn');
+        banner.classList.add('hidden');
+    } else if (mode === 'offline') {
+        badge.textContent = 'НЕТ СВЯЗИ';
+        badge.classList.add('badge-danger');
+        $('#conn-banner-text').textContent = detail || 'Потеряна связь с сервером SysInfoGo. Показаны последние полученные данные.';
+        banner.classList.remove('hidden');
+    } else if (mode === 'static') {
+        badge.textContent = 'ОТЧЁТ';
+        badge.classList.add('badge-static');
+        banner.classList.add('hidden');
+    }
+}
 
 async function tick() {
-    if (state.inFlight || document.hidden) return;
+    if (state.isStatic || (state.inFlight && !state.forceRefresh) || document.hidden) return;
     state.inFlight = true;
+    state.forceRefresh = false;
     try {
         const r = await fetch('api/info');
         if (r.ok) {
             const d = await r.json();
             state.data = d;
+            state.canKill = Boolean(d.can_kill);
+            state.csrfToken = d.csrf_token || '';
             if (d.interval_ms > 0) state.intervalMs = d.interval_ms;
             recordHistory(d, Date.now());
             render(d);
             state.backoff = 0;
+            setConnStatus('live');
+        } else {
+            state.backoff = Math.min(state.backoff + 1, 5);
+            if (r.status === 503 && !state.data) {
+                setConnStatus('connecting');
+            } else {
+                setConnStatus('offline', `Сервер вернул ошибку HTTP ${r.status}. Повторная попытка автоматически…`);
+            }
         }
     } catch (e) {
         state.backoff = Math.min(state.backoff + 1, 5);
+        setConnStatus('offline', 'Потеряна связь с сервером SysInfoGo. Показаны последние полученные данные.');
     } finally {
         state.inFlight = false;
     }
 }
 
+let pollTimer = null;
+function scheduleNext() {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(loop, state.intervalMs * (1 + state.backoff));
+}
+
 function loop() {
-    tick().finally(() => setTimeout(loop, state.intervalMs * (1 + state.backoff)));
+    tick().finally(scheduleNext);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
     $('#modal-close').addEventListener('click', closeModal);
     $('#modal-overlay').addEventListener('click', closeModal);
     $('#btn-diagnostic').addEventListener('click', openDiagnostic);
+    $('#btn-power').addEventListener('click', () => openPower(7));
+    $('#btn-retry').addEventListener('click', () => { state.backoff = 0; tick(); });
+
+    const injectedLocale = $('#injected-locale')?.textContent.trim();
+    if (injectedLocale) {
+        try { DICT = JSON.parse(injectedLocale); translateStaticDOM(); } catch (e) { /* optional */ }
+    }
+
+    const injected = $('#injected-data')?.textContent.trim();
+    if (injected) {
+        state.isStatic = true;
+        setConnStatus('static');
+        try {
+            const d = JSON.parse(injected);
+            state.data = d;
+            render(d);
+        } catch (e) {
+            $('#loading-state').replaceChildren(el('p', { class: 'color-danger', text: 'Не удалось прочитать встроенные данные отчёта.' }));
+        }
+        return;
+    }
 
     try {
         const r = await fetch('api/locale');
         if (r.ok) { DICT = await r.json(); translateStaticDOM(); }
     } catch (e) { /* offline dictionary is optional */ }
 
-    const injected = $('#injected-data')?.textContent.trim();
-    if (injected) {
-        // static HTML export
-        try { render(JSON.parse(injected)); } catch (e) { console.error(e); }
-        return;
-    }
-
-    $('#live-badge').style.display = 'inline-block';
-    $('#export-buttons').style.display = 'flex';
+    $('#export-buttons').classList.remove('hidden');
+    setConnStatus('connecting');
     loop();
     document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 });

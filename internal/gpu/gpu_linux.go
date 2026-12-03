@@ -11,7 +11,9 @@ import (
 )
 
 func getLspciVGA(ctx context.Context) string {
-	cmd := exec.CommandContext(ctx, "lspci")
+	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "lspci")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -90,7 +92,8 @@ func collectNvidiaLinux(ctx context.Context, g *GPUInfo) []output.Warning {
 		return nil
 	}
 
-	fields := strings.Split(strings.TrimSpace(string(out)), ",")
+	firstLine := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
+	fields := strings.Split(strings.TrimSpace(firstLine), ",")
 	if len(fields) >= 1 {
 		g.Name = strings.TrimSpace(fields[0])
 		g.Vendor = "NVIDIA"

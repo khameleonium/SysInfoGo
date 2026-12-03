@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -11,39 +12,69 @@ import (
 	"github.com/user/sysinfogo/internal/storage"
 )
 
-func createBox(title string) *tview.TextView {
+func (a *App) createBox(title string) *tview.TextView {
 	tv := tview.NewTextView().
 		SetDynamicColors(true).
 		SetRegions(true).
 		SetWrap(true)
 	tv.SetBorder(true).
+		SetBorderColor(tcell.ColorDefault).
 		SetTitle(fmt.Sprintf(" %s ", title)).
 		SetTitleColor(tcell.ColorGreen)
+	tv.SetText("[yellow]" + locale.T("Загрузка…") + "[-]")
 
 	tv.SetFocusFunc(func() {
 		tv.SetBorderColor(tcell.ColorYellow)
+		a.syncFocusIdx(tv)
 	})
 	tv.SetBlurFunc(func() {
-		tv.SetBorderColor(tcell.ColorWhite)
+		tv.SetBorderColor(tcell.ColorDefault)
 	})
 	return tv
 }
 
-func createTable(title string) *tview.Table {
+func (a *App) createTable(title string) *tview.Table {
 	table := tview.NewTable().
 		SetBorders(false).
 		SetSelectable(true, false)
 	table.SetBorder(true).
+		SetBorderColor(tcell.ColorDefault).
 		SetTitle(fmt.Sprintf(" %s ", title)).
 		SetTitleColor(tcell.ColorGreen)
 
 	table.SetFocusFunc(func() {
 		table.SetBorderColor(tcell.ColorYellow)
+		a.syncFocusIdx(table)
 	})
 	table.SetBlurFunc(func() {
-		table.SetBorderColor(tcell.ColorWhite)
+		table.SetBorderColor(tcell.ColorDefault)
 	})
 	return table
+}
+
+func (a *App) updateFooter() {
+	T := locale.T
+	procMode := "ТОП-10"
+	if a.allProcesses {
+		procMode = "ВСЕ"
+	}
+	a.footerWidget.SetText(fmt.Sprintf(
+		"[yellow]%s:[-] Tab - панели | Enter - действие | p - %s [%s] | d - %s | q/Esc - %s",
+		T("Горячие клавиши"), T("Процессы"), procMode, T("Диагностика"), T("Выход"),
+	))
+}
+
+func (a *App) showInfoModal(msg string, returnFocus tview.Primitive) {
+	a.infoModal.SetText(msg).SetDoneFunc(func(_ int, _ string) {
+		a.pages.HidePage("info_modal")
+		if returnFocus != nil {
+			a.app.SetFocus(returnFocus)
+		} else {
+			a.restoreFocus()
+		}
+	})
+	a.pages.ShowPage("info_modal")
+	a.app.SetFocus(a.infoModal)
 }
 
 func (a *App) initWidgets() {
@@ -51,11 +82,11 @@ func (a *App) initWidgets() {
 
 	a.headerWidget = tview.NewTextView().
 		SetDynamicColors(true).
-		SetTextAlign(tview.AlignCenter)
+		SetTextAlign(tview.AlignCenter).
+		SetText("[green::b]SysInfoGo[-] | [yellow]" + T("Загрузка…") + "[-]")
 
-	a.summaryWidget = createBox(T("Сводка"))
-	a.cpuWidget = createBox(T("Процессор"))
-	a.gpuWidget = createBox(T("Видеокарта"))
+	a.cpuWidget = a.createBox(T("Процессор"))
+	a.gpuWidget = a.createBox(T("Видеокарта"))
 	a.gpuWidget.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() == tcell.KeyEnter {
 			a.showDisplaysData()
@@ -63,44 +94,56 @@ func (a *App) initWidgets() {
 		}
 		return event
 	})
-	a.memoryWidget = createBox(T("Оперативная память"))
-	a.batteryWidget = createBox(T("Батарея"))
+	a.memoryWidget = a.createBox(T("Оперативная память"))
+	a.batteryWidget = a.createBox(T("Батарея"))
 
-	a.processesWidget = createTable(T("Процессы"))
+	a.processesWidget = a.createTable(T("Процессы"))
 	a.processesWidget.SetSelectedFunc(func(row, column int) {
 		if row == 0 {
-			return // header
+			return
 		}
-		cell := a.processesWidget.GetCell(row, 0) // PID is in column 0
+		cell := a.processesWidget.GetCell(row, 0)
 		if cell == nil || cell.Text == "" {
 			return
 		}
 		var pid int32
-		fmt.Sscanf(cell.Text, "%d", &pid)
+		if _, err := fmt.Sscanf(cell.Text, "%d", &pid); err != nil || pid <= 0 {
+			return
+		}
+		if int(pid) == os.Getpid() {
+			a.showInfoModal("Нельзя завершить сам процесс SysInfoGo.", a.processesWidget)
+			return
+		}
 
-		nameCell := a.processesWidget.GetCell(row, 1) // Name is in column 1
+		nameCell := a.processesWidget.GetCell(row, 1)
 		name := ""
 		if nameCell != nil {
 			name = nameCell.Text
 		}
 
 		a.selectedPID = pid
-		a.killModal.SetText(fmt.Sprintf("%s %s (PID: %d)?", T("Завершить процесс"), name, pid))
+		a.killModal.SetText(fmt.Sprintf("%s %s (PID: %d)?\n(Принудительное завершение)", T("Завершить процесс"), name, pid))
 
-		a.killModal.SetDoneFunc(func(buttonIndex int, buttonLabel string) {
-			if buttonIndex == 0 {
+		// Button 0 is "Нет" (safe default); Button 1 is "Да".
+		a.killModal.SetDoneFunc(func(buttonIndex int, _ string) {
+			a.pages.HidePage("kill_modal")
+			if buttonIndex == 1 {
 				proc, err := process.NewProcess(a.selectedPID)
 				if err == nil {
-					proc.Kill() // This calls TerminateProcess on Windows, which is a hard kill
+					err = proc.Kill()
+				}
+				if err != nil {
+					a.showInfoModal(fmt.Sprintf("Не удалось завершить процесс %s (PID %d):\n%v", name, a.selectedPID, err), a.processesWidget)
+					return
 				}
 			}
-			a.pages.HidePage("kill_modal")
 			a.app.SetFocus(a.processesWidget)
 		})
 		a.pages.ShowPage("kill_modal")
+		a.app.SetFocus(a.killModal)
 	})
 
-	a.storageWidget = createTable(T("Накопители"))
+	a.storageWidget = a.createTable(T("Накопители"))
 	a.storageWidget.SetSelectedFunc(func(row, column int) {
 		if row == 0 {
 			return
@@ -110,15 +153,17 @@ func (a *App) initWidgets() {
 				idx := row - 1
 				if idx >= 0 && idx < len(sInfo.Disks) {
 					disk := sInfo.Disks[idx]
-					if disk.DeviceName != "" {
-						a.showSmartData(disk.DeviceName, disk.Model)
+					if disk.IsRAMDisk || disk.DeviceName == "" {
+						a.showInfoModal("SMART недоступен для данного накопителя.", a.storageWidget)
+						return
 					}
+					a.showSmartData(disk.DeviceName, disk.Model)
 				}
 			}
 		}
 	})
 
-	a.networkWidget = createTable(T("Сеть"))
+	a.networkWidget = a.createTable(T("Сеть"))
 	a.networkWidget.SetSelectedFunc(func(row, column int) {
 		if row == 0 {
 			return
@@ -136,29 +181,28 @@ func (a *App) initWidgets() {
 
 	a.footerWidget = tview.NewTextView().
 		SetDynamicColors(true).
-		SetTextAlign(tview.AlignCenter).
-		SetText(fmt.Sprintf("[yellow]%s:[white] q - %s | p - %s | d - %s | Enter - %s", T("Горячие клавиши"), T("Выход"), T("Все процессы"), T("Диагностика"), T("Детали/SMART/Дисплеи")))
+		SetTextAlign(tview.AlignCenter)
+	a.updateFooter()
 
+	// Safe default button first ("Нет"), destructive action second ("Да").
 	a.killModal = tview.NewModal().
-		AddButtons([]string{T("Да"), T("Нет")})
+		AddButtons([]string{T("Нет"), T("Да")})
+	a.infoModal = tview.NewModal().
+		AddButtons([]string{T("Закрыть")})
 }
 
 func (a *App) setupLayout() {
-	// Grid layout
 	grid := tview.NewGrid().
-		SetRows(3, 0, 0, 1). // Header, Middle1, Middle2, Footer
-		SetColumns(0, 0, 0). // 3 columns
+		SetRows(3, 0, 0, 1).
+		SetColumns(0, 0, 0).
 		SetBorders(false)
 
-	// Header spanning 3 columns
 	grid.AddItem(a.headerWidget, 0, 0, 1, 3, 0, 0, false)
 
-	// Middle1: CPU (col 0), GPU (col 1), Processes (col 2, span 2 rows)
 	grid.AddItem(a.cpuWidget, 1, 0, 1, 1, 0, 0, false)
 	grid.AddItem(a.gpuWidget, 1, 1, 1, 1, 0, 0, false)
-	grid.AddItem(a.processesWidget, 1, 2, 2, 1, 0, 0, true) // Processes is selectable
+	grid.AddItem(a.processesWidget, 1, 2, 2, 1, 0, 0, true)
 
-	// Middle2: Memory + Battery (col 0), Storage + Network (col 1)
 	leftSplit := tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(a.memoryWidget, 0, 1, false).
 		AddItem(a.batteryWidget, 0, 1, false)
@@ -170,7 +214,6 @@ func (a *App) setupLayout() {
 	grid.AddItem(leftSplit, 2, 0, 1, 1, 0, 0, false)
 	grid.AddItem(midSplit, 2, 1, 1, 1, 0, 0, false)
 
-	// Footer spanning 3 columns
 	grid.AddItem(a.footerWidget, 3, 0, 1, 3, 0, 0, false)
 
 	a.focusRing = []tview.Primitive{
@@ -186,4 +229,5 @@ func (a *App) setupLayout() {
 
 	a.pages.AddPage("main", grid, true, true)
 	a.pages.AddPage("kill_modal", a.killModal, false, false)
+	a.pages.AddPage("info_modal", a.infoModal, false, false)
 }

@@ -3,96 +3,115 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SysInfoGo Dashboard</title>
+    <title>SysInfoGo — Мониторинг системы</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <div class="dashboard">
         <header class="header">
             <div class="logo">
-                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="url(#gradient)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="url(#gradient)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <defs>
                         <linearGradient id="gradient" x1="0%" y1="0%" x2="100%" y2="100%">
-                            <stop offset="0%" stop-color="#3b82f6" />
-                            <stop offset="100%" stop-color="#8b5cf6" />
+                            <stop offset="0%" stop-color="#60a5fa" />
+                            <stop offset="100%" stop-color="#a78bfa" />
                         </linearGradient>
                     </defs>
                     <path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"></path>
                 </svg>
                 <h1>SysInfoGo</h1>
-                <span class="badge" id="live-badge" style="display: none;">LIVE</span>
+                <span class="badge hidden" id="live-badge" aria-live="polite">LIVE</span>
             </div>
             <div class="actions">
-                <div class="meta" id="header-meta" data-i18n="Загрузка...">
-                    Загрузка...
+                <div class="meta" id="header-meta" data-i18n="Загрузка…">
+                    Загрузка…
                 </div>
-                <div class="export-buttons" id="export-buttons" style="display: none;">
-                    <button class="btn btn-warn" id="btn-diagnostic" data-i18n="🔍 Диагностика">🔍 Диагностика</button>
-                    <a href="/api/export/txt" class="btn">TXT</a>
-                    <a href="/api/export/csv" class="btn">CSV</a>
-                    <a href="/api/export/html" class="btn">HTML</a>
+                <div class="export-buttons hidden" id="export-buttons">
+                    <button type="button" class="btn btn-accent" id="btn-power" title="История включений, выключений, сна и сбоев ОС" data-i18n="Питание и сбои">Питание и сбои</button>
+                    <button type="button" class="btn btn-warn" id="btn-diagnostic" title="Глубокая проверка датчиков, подсистем и прав доступа" data-i18n="Диагностика">Диагностика</button>
+                    <a href="/api/export/txt" download="sysinfo_report.txt" class="btn" title="Скачать полный текстовый отчёт">TXT</a>
+                    <a href="/api/export/csv" download="sysinfo_processes.csv" class="btn" title="Скачать таблицу процессов в CSV">CSV</a>
+                    <a href="/api/export/html" download="sysinfo_report.html" class="btn" title="Скачать автономный HTML-отчёт">HTML</a>
                 </div>
             </div>
         </header>
 
-        <main class="grid-container" id="grid-container">
-            <!-- Row 1: Summary, CPU & RAM (combined), GPU, Battery -->
-            <div class="card" id="card-summary" style="display: none;">
-                <div class="card-header" data-i18n="Сводка">Сводка</div>
-                <div class="card-body" id="content-summary"></div>
-            </div>
+        <div id="conn-banner" class="banner banner-danger hidden" role="alert">
+            <span id="conn-banner-text">Потеряна связь с сервером SysInfoGo. Показаны последние полученные данные.</span>
+            <button type="button" class="btn btn-sm" id="btn-retry">Повторить</button>
+        </div>
 
-            <div class="card" id="card-cpuram" style="display: none;">
-                <div class="card-header" data-i18n="Процессор и ОЗУ">Процессор и ОЗУ</div>
+        <section id="warnings-banner" class="banner banner-warn hidden" aria-label="Предупреждения">
+            <div class="banner-title" data-i18n="Предупреждения">Предупреждения</div>
+            <ul id="warnings-list" class="warnings-list"></ul>
+        </section>
+
+        <div id="loading-state" class="loading-state" role="status" aria-live="polite">
+            <div class="spinner" aria-hidden="true"></div>
+            <p data-i18n="Сбор данных…">Сбор данных…</p>
+        </div>
+
+        <main class="grid-container" id="grid-container">
+            <section class="card hidden" id="card-summary" aria-labelledby="hdr-summary">
+                <h2 class="card-header" id="hdr-summary" data-i18n="Сводка">Сводка</h2>
+                <div class="card-body" id="content-summary"></div>
+            </section>
+
+            <section class="card hidden" id="card-cpuram" aria-labelledby="hdr-cpuram">
+                <h2 class="card-header" id="hdr-cpuram" data-i18n="Процессор и ОЗУ">Процессор и ОЗУ</h2>
                 <div class="card-body">
                     <div id="content-cpu"></div>
-                    <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px dashed var(--card-border);" id="content-memory"></div>
+                    <div class="card-divider" id="content-memory"></div>
                 </div>
-            </div>
+            </section>
 
-            <div class="card" id="card-gpu" style="display: none;">
-                <div class="card-header" data-i18n="Видеокарта">Видеокарта</div>
+            <section class="card hidden" id="card-gpu" aria-labelledby="hdr-gpu">
+                <h2 class="card-header" id="hdr-gpu" data-i18n="Видеокарта">Видеокарта</h2>
                 <div class="card-body" id="content-gpu"></div>
-            </div>
+            </section>
 
-            <div class="card" id="card-battery" style="display: none;">
-                <div class="card-header" data-i18n="Батарея">Батарея</div>
+            <section class="card hidden" id="card-motherboard" aria-labelledby="hdr-motherboard">
+                <h2 class="card-header" id="hdr-motherboard" data-i18n="Материнская плата">Материнская плата</h2>
+                <div class="card-body" id="content-motherboard"></div>
+            </section>
+
+            <section class="card hidden" id="card-battery" aria-labelledby="hdr-battery">
+                <h2 class="card-header" id="hdr-battery" data-i18n="Батарея">Батарея</h2>
                 <div class="card-body" id="content-battery"></div>
-            </div>
+            </section>
 
-            <!-- Row 2: Network (Full Width) -->
-            <div class="card card-wide" id="card-network" style="display: none;">
-                <div class="card-header" data-i18n="Сеть">Сеть</div>
+            <section class="card card-wide hidden" id="card-network" aria-labelledby="hdr-network">
+                <h2 class="card-header" id="hdr-network" data-i18n="Сеть">Сеть</h2>
                 <div class="card-body" id="content-network"></div>
-            </div>
+            </section>
 
-            <!-- Row 3: Processes (Full Width) -->
-            <div class="card card-wide" id="card-processes" style="display: none;">
-                <div class="card-header" data-i18n="Процессы">Процессы</div>
+            <section class="card card-wide hidden" id="card-processes" aria-labelledby="hdr-processes">
+                <h2 class="card-header" id="hdr-processes" data-i18n="Процессы">Процессы</h2>
                 <div class="card-body" id="content-processes"></div>
-            </div>
+            </section>
 
-            <!-- Row 4: Storage (Full Width) -->
-            <div class="card card-wide" id="card-storage" style="display: none;">
-                <div class="card-header" data-i18n="Накопители">Накопители</div>
+            <section class="card card-wide hidden" id="card-storage" aria-labelledby="hdr-storage">
+                <h2 class="card-header" id="hdr-storage" data-i18n="Накопители">Накопители</h2>
                 <div class="card-body" id="content-storage"></div>
-            </div>
+            </section>
         </main>
     </div>
 
-    <!-- Modals -->
-    <div id="modal-overlay" class="modal-overlay" style="display: none;"></div>
-    <div id="modal" class="modal" style="display: none;">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Accessible Modal Dialog -->
+    <div id="modal-overlay" class="modal-overlay hidden"></div>
+    <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
         <div class="modal-header">
-            <h3 id="modal-title">Title</h3>
-            <button class="btn" id="modal-close" data-i18n="Закрыть">Закрыть</button>
+            <h3 id="modal-title">Диалог</h3>
+            <button type="button" class="btn" id="modal-close" data-i18n="Закрыть">Закрыть</button>
         </div>
         <div class="modal-body" id="modal-body"></div>
     </div>
 
-    <!-- Для экспорта в статику -->
+    <!-- Встраиваемые данные при экспорте в автономный HTML -->
+    <script id="injected-locale" type="application/json"></script>
     <script id="injected-data" type="application/json"></script>
-    <!-- Основной скрипт -->
     <script src="app.js"></script>
 </body>
 </html>

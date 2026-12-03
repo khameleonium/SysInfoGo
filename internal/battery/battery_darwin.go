@@ -5,23 +5,27 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/user/sysinfogo/internal/output"
 )
 
 func collect(ctx context.Context) (*Info, []output.Warning, error) {
-	cmd := exec.CommandContext(ctx, "pmset", "-g", "batt")
+	battCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(battCtx, "pmset", "-g", "batt")
 	out, err := cmd.Output()
 	if err != nil {
 		return &Info{Present: false}, nil, nil
 	}
 
-	info := &Info{Present: true, Status: "неизвестно"}
 	raw := string(out)
 	lines := strings.Split(raw, "\n")
 
+	info := &Info{Present: false, Status: "неизвестно"}
 	for _, line := range lines {
-		if strings.Contains(line, "InternalBattery") || strings.Contains(line, "Battery") {
+		if strings.Contains(line, "InternalBattery") {
+			info.Present = true
 			if strings.Contains(line, "discharging") {
 				info.Status = "разряжается"
 			} else if strings.Contains(line, "charging") {
@@ -47,7 +51,13 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 		}
 	}
 
-	cmdSP := exec.CommandContext(ctx, "system_profiler", "SPPowerDataType")
+	if !info.Present {
+		return info, nil, nil
+	}
+
+	spCtx, cancelSP := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelSP()
+	cmdSP := exec.CommandContext(spCtx, "system_profiler", "SPPowerDataType")
 	if outSP, err := cmdSP.Output(); err == nil {
 		linesSP := strings.Split(string(outSP), "\n")
 		for _, line := range linesSP {

@@ -168,6 +168,10 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 	}
 
 	for _, rd := range detectRAMDisks(ctx, usageByLetter, driveToDisk) {
+		var used uint64
+		if rd.Total >= rd.Free {
+			used = rd.Total - rd.Free
+		}
 		disks = append(disks, DiskInfo{
 			Model:     fmt.Sprintf("RAM-диск (%s:)", rd.Name),
 			Interface: "RAM Disk",
@@ -180,7 +184,7 @@ func collect(ctx context.Context) (*Info, []output.Warning, error) {
 				FSType:     rd.FSType,
 				TotalGB:    float64(rd.Total) / (1024 * 1024 * 1024),
 				FreeGB:     float64(rd.Free) / (1024 * 1024 * 1024),
-				UsedPct:    percent(rd.Total-rd.Free, rd.Total),
+				UsedPct:    percent(used, rd.Total),
 			}},
 		})
 	}
@@ -269,9 +273,9 @@ func findWMIByDiskNumber(disks []wmiDisk, num int) DiskInfo {
 	return DiskInfo{DiskNumber: num, DeviceName: fmt.Sprintf("pd%d", num)}
 }
 
-// mediaType prefers the MSFT_PhysicalDisk numeric code (authoritative); it only
-// falls back to string sniffing for unambiguous cases and otherwise returns ""
-// rather than guessing HDD.
+// mediaType reports only authoritative OS-provided media types (MSFT_PhysicalDisk
+// numeric code, or Win32_DiskDrive Removable/USB media). It never guesses SSD/HDD
+// from the drive model name.
 func mediaType(wd wmiDisk) string {
 	switch wd.MSFTMediaCode {
 	case 3:
@@ -281,15 +285,11 @@ func mediaType(wd wmiDisk) string {
 	case 5:
 		return "SCM"
 	}
-	upper := strings.ToUpper(wd.MediaType + " " + wd.InterfaceType + " " + wd.Model)
-	switch {
-	case strings.Contains(upper, "SSD"), strings.Contains(upper, "NVME"):
-		return "SSD"
-	case strings.Contains(upper, "USB"), strings.Contains(upper, "REMOVABLE"):
+	upper := strings.ToUpper(wd.MediaType + " " + wd.InterfaceType)
+	if strings.Contains(upper, "USB") || strings.Contains(upper, "REMOVABLE") {
 		return "USB"
-	default:
-		return ""
 	}
+	return ""
 }
 
 // interfaceName prefers the MSFT_PhysicalDisk BusType code; falls back to the
@@ -342,14 +342,9 @@ func busTypeName(code int) string {
 	}
 }
 
-func classifyPartType(partType string) string {
-	upper := strings.ToUpper(partType)
-	if strings.Contains(upper, "SYSTEM") || strings.Contains(upper, "EFI") {
-		return "FAT32"
-	}
-	if strings.Contains(upper, "RECOVERY") {
-		return "NTFS"
-	}
+// classifyPartType leaves FSType empty for hidden partitions when WMI does not
+// report an actual filesystem, rather than guessing FAT32/NTFS from the name.
+func classifyPartType(_ string) string {
 	return ""
 }
 
@@ -572,13 +567,9 @@ func collectSmartWindows(ctx context.Context, d *DiskInfo) []output.Warning {
 		target += ":"
 	}
 
-	smartCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	smartCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	out, _, err := ExecSmartctl(smartCtx, "-A", target)
-	if err != nil {
-		return nil
-	}
-	parseSmartOutput(string(out), d)
+	collectSmartCached(smartCtx, target, d)
 	return nil
 }

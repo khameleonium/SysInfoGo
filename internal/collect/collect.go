@@ -7,6 +7,7 @@ package collect
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/user/sysinfogo/internal/battery"
@@ -30,25 +31,33 @@ var Names = []string{
 type collectFunc func(context.Context) (any, []output.Warning)
 
 var registry = map[string]collectFunc{
-	"summary":     wrap(summary.Collect),
-	"cpu":         wrap(cpu.Collect),
-	"memory":      wrap(memory.Collect),
-	"storage":     wrap(storage.Collect),
-	"gpu":         wrap(gpu.Collect),
-	"network":     wrap(network.Collect),
-	"motherboard": wrap(motherboard.Collect),
-	"processes":   wrap(processes.Collect),
-	"battery":     wrap(battery.Collect),
+	"summary":     wrap("summary", summary.Collect),
+	"cpu":         wrap("cpu", cpu.Collect),
+	"memory":      wrap("memory", memory.Collect),
+	"storage":     wrap("storage", storage.Collect),
+	"gpu":         wrap("gpu", gpu.Collect),
+	"network":     wrap("network", network.Collect),
+	"motherboard": wrap("motherboard", motherboard.Collect),
+	"processes":   wrap("processes", processes.Collect),
+	"battery":     wrap("battery", battery.Collect),
 }
 
 // wrap adapts a collector's (*T, warnings, error) signature to collectFunc.
 // On error or a nil payload it yields an untyped nil, so callers can rely on
 // `results[name] == nil` (a typed-nil pointer would slip through and panic the
-// formatters).
-func wrap[T any](fn func(context.Context) (*T, []output.Warning, error)) collectFunc {
+// formatters), and surfaces the error as an explicit Warning so failed
+// sections never vanish silently.
+func wrap[T any](name string, fn func(context.Context) (*T, []output.Warning, error)) collectFunc {
 	return func(ctx context.Context) (any, []output.Warning) {
 		v, warns, err := fn(ctx)
-		if err != nil || v == nil {
+		if err != nil {
+			warns = append(warns, output.Warning{
+				Section: name,
+				Message: fmt.Sprintf("Не удалось собрать раздел %s: %v", name, err),
+			})
+			return nil, warns
+		}
+		if v == nil {
 			return nil, warns
 		}
 		return v, warns

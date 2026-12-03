@@ -4,45 +4,74 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
-var translations map[string]string
+var (
+	mu           sync.RWMutex
+	translations map[string]string
+)
 
+// Load reads optional sysinfogo_locale.json, checking the current working
+// directory first and then the directory containing the executable.
 func Load() error {
-	translations = make(map[string]string)
+	loaded := make(map[string]string)
 
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+	candidates := []string{"sysinfogo_locale.json"}
+	if exe, err := os.Executable(); err == nil {
+		exePath := filepath.Join(filepath.Dir(exe), "sysinfogo_locale.json")
+		candidates = append(candidates, exePath)
 	}
-	dir := filepath.Dir(exe)
-	path := filepath.Join(dir, "sysinfogo_locale.json")
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	var lastErr error
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				lastErr = err
+			}
+			continue
 		}
-		return err
+		if err := json.Unmarshal(data, &loaded); err != nil {
+			lastErr = err
+			continue
+		}
+		lastErr = nil
+		break
 	}
 
-	return json.Unmarshal(data, &translations)
+	mu.Lock()
+	translations = loaded
+	mu.Unlock()
+	return lastErr
 }
 
+// T translates key using the loaded dictionary, falling back to key when
+// missing or mapped to an empty string.
 func T(key string) string {
-	if val, ok := translations[key]; ok {
+	mu.RLock()
+	val, ok := translations[key]
+	mu.RUnlock()
+	if ok && val != "" {
 		return val
 	}
 	return key
 }
 
+// GetDictionary returns a safe copy of the currently loaded translation map.
 func GetDictionary() map[string]string {
-	if translations == nil {
-		return map[string]string{}
+	mu.RLock()
+	defer mu.RUnlock()
+	out := make(map[string]string, len(translations))
+	for k, v := range translations {
+		if v != "" {
+			out[k] = v
+		}
 	}
-	return translations
+	return out
 }
 
+// SaveDefault writes DefaultDictionary to path as pretty-printed JSON.
 func SaveDefault(path string) error {
 	data, err := json.MarshalIndent(DefaultDictionary, "", "  ")
 	if err != nil {

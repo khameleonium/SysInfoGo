@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/user/sysinfogo/internal/cpu"
 	"github.com/user/sysinfogo/internal/gpu"
@@ -31,7 +32,7 @@ func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 		adminCheck.Status = StatusOK
 	} else {
 		adminCheck.Status = StatusWarn
-		adminCheck.ErrorMessage = "Утилита запущены без привилегий root (sudo)"
+		adminCheck.ErrorMessage = "Утилита запущена без привилегий root (sudo)"
 		adminCheck.RootCause = "Linux ограничивает доступ обычным пользователям к прямым устройствам MSR, /dev/mem, /dev/sd* и /dev/nvme*."
 		adminCheck.Recommendation = "Запустите утилиту с правами суперпользователя: 'sudo sysinfogo -d'."
 		report.HasWarnings = true
@@ -87,6 +88,8 @@ func runCPUDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 		tempCheck.Recommendation = "1. Запустите 'sudo modprobe coretemp' (для Intel) или 'sudo modprobe k10temp' (для AMD).\n2. Установите lm-sensors: 'sudo apt install lm-sensors && sudo sensors-detect'."
 		report.HasWarnings = true
 	}
+	report.Checks = append(report.Checks, tempCheck)
+
 	fanCheck := CheckItem{Name: "Датчик кулера CPU (Linux sysfs hwmon)"}
 	if cpuInfo.FanSpeedRPM > 0 {
 		fanCheck.Status = StatusOK
@@ -170,6 +173,7 @@ func runRAMDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 	memInfo, _, _ := memory.Collect(ctx)
 	if memInfo == nil {
 		report.Checks = append(report.Checks, CheckItem{Name: "Сбор ОЗУ", Status: StatusFail})
+		report.HasErrors = true
 		return report
 	}
 	report.Checks = append(report.Checks, CheckItem{
@@ -185,6 +189,7 @@ func runStorageDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 	stInfo, _, _ := storage.Collect(ctx)
 	if stInfo == nil || len(stInfo.Disks) == 0 {
 		report.Checks = append(report.Checks, CheckItem{Name: "Диски", Status: StatusFail})
+		report.HasErrors = true
 		return report
 	}
 	report.Checks = append(report.Checks, CheckItem{
@@ -198,8 +203,22 @@ func runStorageDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 		}
 		smCheck := CheckItem{Name: fmt.Sprintf("SMART: %s", d.Model)}
 		if d.Health != "" {
-			smCheck.Status = StatusOK
 			smCheck.Value = fmt.Sprintf("Здоровье: %s", d.Health)
+			upperHealth := strings.ToUpper(d.Health)
+			switch {
+			case strings.Contains(upperHealth, "FAIL"):
+				smCheck.Status = StatusFail
+				smCheck.ErrorMessage = "Накопитель сообщает о критическом состоянии SMART (" + d.Health + ")"
+				smCheck.Recommendation = "Немедленно создайте резервную копию данных и замените накопитель."
+				report.HasErrors = true
+			case strings.Contains(upperHealth, "WARN"):
+				smCheck.Status = StatusWarn
+				smCheck.ErrorMessage = "Обнаружены предупреждения SMART (" + d.Health + ")"
+				smCheck.Recommendation = "Проверьте полный отчёт: sudo sysinfogo -smart a"
+				report.HasWarnings = true
+			default:
+				smCheck.Status = StatusOK
+			}
 		} else {
 			smCheck.Status = StatusWarn
 			smCheck.ErrorMessage = "SMART недоступен"

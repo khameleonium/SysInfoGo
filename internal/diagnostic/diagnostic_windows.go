@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/user/sysinfogo/internal/cpu"
 	"github.com/user/sysinfogo/internal/gpu"
@@ -20,10 +21,7 @@ import (
 )
 
 func checkAdminRights() bool {
-	mod := syscall.NewLazyDLL("shell32.dll")
-	proc := mod.NewProc("IsUserAnAdmin")
-	ret, _, _ := proc.Call()
-	return ret != 0
+	return windows.GetCurrentProcessToken().IsElevated()
 }
 
 func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
@@ -37,8 +35,8 @@ func runEnvDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 		adminCheck.Status = StatusOK
 	} else {
 		adminCheck.Status = StatusWarn
-		adminCheck.ErrorMessage = "Утилита запущены без прав Администратора"
-		adminCheck.RootCause = "Windows ограничивает доступ неконсолидированных процессов к кольцу 0 (Ring 0), дескрипторам дисков \\\\.\\PhysicalDrive и регистру MSR процессора."
+		adminCheck.ErrorMessage = "Утилита запущена без прав Администратора"
+		adminCheck.RootCause = "Windows ограничивает доступ непривилегированных процессов к дескрипторам дисков \\\\.\\PhysicalDrive и датчикам MSR/ACPI."
 		adminCheck.Recommendation = "Перезапустите консоль (CMD или PowerShell) от имени Администратора и запустите SysInfoGo повторно."
 		report.HasWarnings = true
 	}
@@ -186,7 +184,6 @@ func runGPUDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 			report.HasWarnings = true
 		}
 		report.Checks = append(report.Checks, gpuFanCheck)
-		report.Checks = append(report.Checks, gCheck)
 
 		if g.Vendor == "NVIDIA" {
 			nvCheck := CheckItem{Name: fmt.Sprintf("NVIDIA Management Interface (%s)", g.Name)}
@@ -198,7 +195,7 @@ func runGPUDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 				nvCheck.Value = fmt.Sprintf("nvidia-smi доступен, вер. драйвера: %s", strings.TrimSpace(string(out)))
 			} else {
 				nvCheck.Status = StatusWarn
-				nvCheck.ErrorMessage = "Утилита nvidia-smi недоступна или вербовала ошибку"
+				nvCheck.ErrorMessage = "Утилита nvidia-smi недоступна или вернула ошибку"
 				nvCheck.RootCause = "Утилита nvidia-smi отсутствует в системном PATH или служба NVIDIA Display Driver не отвечает."
 				nvCheck.Recommendation = "Добавьте путь 'C:\\Program Files\\NVIDIA Corporation\\NVSMI' в системную переменную PATH или переустановите драйвер NVIDIA."
 				report.HasWarnings = true
@@ -276,8 +273,22 @@ func runStorageDiagnostics(ctx context.Context, isAdmin bool) ComponentReport {
 		}
 		smCheck := CheckItem{Name: fmt.Sprintf("SMART для диска: %s (Disk %d)", d.Model, d.DiskNumber)}
 		if d.Health != "" && d.Health != "Unknown" {
-			smCheck.Status = StatusOK
 			smCheck.Value = fmt.Sprintf("Здоровье: %s | Температура: %.0f°C", d.Health, d.TempC)
+			upperHealth := strings.ToUpper(d.Health)
+			switch {
+			case strings.Contains(upperHealth, "FAIL"):
+				smCheck.Status = StatusFail
+				smCheck.ErrorMessage = "Накопитель сообщает о критическом состоянии SMART (" + d.Health + ")"
+				smCheck.Recommendation = "Немедленно создайте резервную копию данных и замените накопитель."
+				report.HasErrors = true
+			case strings.Contains(upperHealth, "WARN"):
+				smCheck.Status = StatusWarn
+				smCheck.ErrorMessage = "Обнаружены предупреждения SMART (" + d.Health + ")"
+				smCheck.Recommendation = "Проверьте полный отчёт: sysinfogo -smart a"
+				report.HasWarnings = true
+			default:
+				smCheck.Status = StatusOK
+			}
 		} else {
 			smCheck.Status = StatusWarn
 			smCheck.ErrorMessage = "SMART атрибуты не считываются"

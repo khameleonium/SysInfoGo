@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 var (
 	resolvedBinary string
 	resolvedStatus string
+	extractedDir   string
 	resolveMutex   sync.Mutex
 	resolvedAt     time.Time
 )
@@ -79,7 +81,13 @@ func (v semVersion) String() string {
 	return fmt.Sprintf("%d.%d", v.Major, v.Minor)
 }
 
+// getEmbeddedBinaryBytes returns the bundled smartctl binary for the current
+// platform. Bundled binaries are x86-64 (amd64) only; other architectures
+// (e.g. arm64) return nil so the system smartmontools package is used instead.
 func getEmbeddedBinaryBytes() []byte {
+	if runtime.GOARCH != "amd64" {
+		return nil
+	}
 	switch runtime.GOOS {
 	case "windows":
 		return smartctlWindows
@@ -129,41 +137,38 @@ func getSmartctlPath(ctx context.Context) (string, string) {
 		}
 	}
 
-	// 2. Fallback to embedded smartctl
+	// 2. Fallback to embedded smartctl extracted into a private, random 0700
+	// per-process directory to prevent shared-/tmp symlink, TOCTOU, and binary
+	// hijacking (LPE) attacks on multi-user systems.
 	embData := getEmbeddedBinaryBytes()
 	if len(embData) > 0 {
-		// Fix 4: Create a dedicated subdirectory to avoid symlink/TOCTOU attacks on predictable paths.
-		tmpDir := filepath.Join(os.TempDir(), "sysinfogo-smartctl")
-		if err := os.MkdirAll(tmpDir, 0700); err == nil {
-			binName := getEmbeddedBinaryName()
-			targetPath := filepath.Join(tmpDir, binName)
-
-			// Verify the target is not a symlink (prevent symlink attacks).
-			if info, statErr := os.Lstat(targetPath); statErr == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					// Remove symlink and re-extract
-					os.Remove(targetPath)
-				}
+		if extractedDir == "" {
+			if dir, mkErr := os.MkdirTemp("", "sysinfogo-smartctl-*"); mkErr == nil {
+				extractedDir = dir
 			}
-
-			// Write embedded file if not exists or size differs
+		}
+		if extractedDir != "" {
+			targetPath := filepath.Join(extractedDir, getEmbeddedBinaryName())
 			stat, statErr := os.Stat(targetPath)
-			if statErr != nil || stat.Size() != int64(len(embData)) {
-				if writeErr := os.WriteFile(targetPath, embData, 0755); writeErr != nil {
-					// If write fails, try system path as fallback
-					if sysPath != "" {
-						resolvedBinary = sysPath
-						resolvedStatus = "Не удалось извлечь встроенный smartctl; используется системный"
-						resolvedAt = time.Now()
-						return resolvedBinary, resolvedStatus
-					}
+			writeOK := statErr == nil && stat.Size() == int64(len(embData))
+			if !writeOK {
+				if writeErr := os.WriteFile(targetPath, embData, 0700); writeErr == nil {
+					writeOK = true
 				}
 			}
-
-			resolvedBinary = targetPath
-			resolvedStatus = fmt.Sprintf("Используется встроенный модуль smartctl v%s", EmbeddedSmartctlVersion)
-			resolvedAt = time.Now()
-			return resolvedBinary, resolvedStatus
+			if writeOK {
+				resolvedBinary = targetPath
+				resolvedStatus = fmt.Sprintf("Используется встроенный модуль smartctl v%s", EmbeddedSmartctlVersion)
+				resolvedAt = time.Now()
+				return resolvedBinary, resolvedStatus
+			}
+			// Never fall through to executing an unwritable/missing targetPath.
+			if sysPath != "" {
+				resolvedBinary = sysPath
+				resolvedStatus = "Не удалось извлечь встроенный smartctl; используется системный"
+				resolvedAt = time.Now()
+				return resolvedBinary, resolvedStatus
+			}
 		}
 	}
 
@@ -179,6 +184,29 @@ func getSmartctlPath(ctx context.Context) (string, string) {
 	resolvedStatus = "smartctl не найден"
 	resolvedAt = time.Now()
 	return resolvedBinary, resolvedStatus
+}
+
+// IsSmartctlOutputUsable reports whether smartctl produced usable SMART output.
+// smartctl encodes status as an 8-bit bitmask:
+//   - bits 0..2 (1, 2, 4): CLI error, device open failure, or failed SMART command
+//   - bits 3..7 (8..128): disk FAILING, pre-fail <= threshold, error/self-test log entries
+//
+// When only bits 3..7 are set, smartctl exits non-zero specifically because the
+// disk has health issues — its stdout still holds the complete SMART report and
+// MUST be parsed rather than discarded.
+func IsSmartctlOutputUsable(out []byte, err error) bool {
+	if len(out) == 0 {
+		return false
+	}
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		return code > 0 && (code&0x07) == 0
+	}
+	return false
 }
 
 // ExecSmartctl runs smartctl using the best resolved binary (system or embedded).
